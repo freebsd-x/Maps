@@ -50,8 +50,7 @@ namespace fs = std::filesystem;
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 static constexpr int    kTileSize      = 256;
-static constexpr int    kMapW          = 1100;
-static constexpr int    kMapH          = 640;
+static constexpr float  kToolbarH      = 48.0f;
 static constexpr int    kZoomMin       = 0;
 static constexpr int    kZoomMax       = 18;
 static constexpr int    kMemCacheMax   = 256;   // max decoded tiles in memory
@@ -97,6 +96,10 @@ struct Poi {
 
 // ── Map state ─────────────────────────────────────────────────────────────────
 
+// The map canvas: the window's map area (set from the window size at start;
+// windows don't resize). Defaults only matter before the window exists.
+static int                g_map_w    = 1100;
+static int                g_map_h    = 640;
 static double             g_lat      = kDefaultLat;
 static double             g_lon      = kDefaultLon;
 static int                g_zoom     = kDefaultZoom;
@@ -119,6 +122,18 @@ static std::unordered_map<TileKey, bool, TileKeyHash> g_pending;
 
 // Rebuild hook (set in main after widget creation)
 static std::function<void()>   g_redraw;
+
+// Tiles arrive in bursts: repaint once for the burst, not once per tile (each
+// repaint renders and uploads the whole map). UI thread only.
+static bool g_redraw_queued = false;
+static void requestRedraw() {
+    if (g_redraw_queued) return;
+    g_redraw_queued = true;
+    XApplication::post([] {
+        g_redraw_queued = false;
+        if (g_redraw) g_redraw();
+    });
+}
 
 // XBus client, set inside the Run() init lambda so button handlers created before
 // Run() (e.g. the GPS button) can reach the bus. Null until the app is running.
@@ -148,8 +163,8 @@ static void latlonToPixel(double lat, double lon, int z,
     double tx = lon2tx(lon, z);
     double ty = lat2ty(lat, z);
     // canvas center corresponds to (cx, cy) in tile-space
-    double origin_x = kMapW / 2.0 - cx * kTileSize;
-    double origin_y = kMapH / 2.0 - cy * kTileSize;
+    double origin_x = g_map_w / 2.0 - cx * kTileSize;
+    double origin_y = g_map_h / 2.0 - cy * kTileSize;
     px = static_cast<int>(origin_x + tx * kTileSize);
     py = static_cast<int>(origin_y + ty * kTileSize);
 }
@@ -336,7 +351,7 @@ static void fetchTile(TileKey key) {
             std::lock_guard<std::mutex> lk(g_pending_mutex);
             g_pending.erase(key);
         }
-        if (g_redraw) g_redraw();
+        requestRedraw();
     });
 }
 
@@ -462,9 +477,9 @@ static void drawPin(std::vector<uint8_t>& canvas, int cw, int ch,
 
 // Draw the full composite map canvas.
 static std::vector<uint8_t> renderMap(double lat, double lon, int zoom) {
-    std::vector<uint8_t> canvas(kMapW * kMapH * 4);
+    std::vector<uint8_t> canvas(g_map_w * g_map_h * 4);
     // Fill with a neutral dark-blue background (ocean colour)
-    for (int i = 0; i < kMapW * kMapH; ++i) {
+    for (int i = 0; i < g_map_w * g_map_h; ++i) {
         canvas[i * 4 + 0] = 0x17;
         canvas[i * 4 + 1] = 0x2B;
         canvas[i * 4 + 2] = 0x3E;
@@ -473,17 +488,31 @@ static std::vector<uint8_t> renderMap(double lat, double lon, int zoom) {
 
     double cx = lon2tx(lon, zoom);
     double cy = lat2ty(lat, zoom);
-    double origin_x = kMapW / 2.0 - cx * kTileSize;
-    double origin_y = kMapH / 2.0 - cy * kTileSize;
+    double origin_x = g_map_w / 2.0 - cx * kTileSize;
+    double origin_y = g_map_h / 2.0 - cy * kTileSize;
 
     int nTiles = 1 << zoom;
     int tx0 = static_cast<int>(std::floor(-origin_x / kTileSize));
     int ty0 = static_cast<int>(std::floor(-origin_y / kTileSize));
-    int tx1 = static_cast<int>(std::ceil((kMapW - origin_x) / kTileSize));
-    int ty1 = static_cast<int>(std::ceil((kMapH - origin_y) / kTileSize));
+    // Exclusive: tiles tx0 .. tx1-1 cover the canvas. (This was inclusive, which
+    // fetched a whole extra row and column of tiles nobody could see.)
+    int tx1 = static_cast<int>(std::ceil((g_map_w - origin_x) / kTileSize));
+    int ty1 = static_cast<int>(std::ceil((g_map_h - origin_y) / kTileSize));
 
-    for (int ty = ty0; ty <= ty1; ++ty) {
-        for (int tx = tx0; tx <= tx1; ++tx) {
+    // Centre-out, so the part of the map being looked at is fetched first.
+    std::vector<std::pair<int, int>> order;
+    for (int ty = ty0; ty < ty1; ++ty)
+        for (int tx = tx0; tx < tx1; ++tx) order.emplace_back(tx, ty);
+    std::sort(order.begin(), order.end(), [&](const auto& a, const auto& b) {
+        auto d = [&](const std::pair<int, int>& t) {
+            double dx = t.first + 0.5 - cx, dy = t.second + 0.5 - cy;
+            return dx * dx + dy * dy;
+        };
+        return d(a) < d(b);
+    });
+
+    for (const auto& [tx, ty] : order) {
+        {
             int tx_w = ((tx % nTiles) + nTiles) % nTiles;
             int ty_c = std::max(0, std::min(nTiles - 1, ty));
 
@@ -501,9 +530,9 @@ static std::vector<uint8_t> renderMap(double lat, double lon, int zoom) {
                 tile = getTile(key);
             }
             if (tile)
-                blitTile(canvas, kMapW, kMapH, *tile, px, py);
+                blitTile(canvas, g_map_w, g_map_h, *tile, px, py);
             else
-                blitPlaceholder(canvas, kMapW, kMapH, px, py);
+                blitPlaceholder(canvas, g_map_w, g_map_h, px, py);
         }
     }
 
@@ -511,17 +540,17 @@ static std::vector<uint8_t> renderMap(double lat, double lon, int zoom) {
     for (const auto& poi : g_pois) {
         int px, py;
         latlonToPixel(poi.lat, poi.lon, zoom, cx, cy, px, py);
-        if (px >= -10 && px < kMapW + 10 && py >= -10 && py < kMapH + 10)
-            drawPin(canvas, kMapW, kMapH, px, py, poi.r, poi.g, poi.b);
+        if (px >= -10 && px < g_map_w + 10 && py >= -10 && py < g_map_h + 10)
+            drawPin(canvas, g_map_w, g_map_h, px, py, poi.r, poi.g, poi.b);
     }
 
     // Draw crosshair at map centre
-    int mx = kMapW / 2, my = kMapH / 2;
+    int mx = g_map_w / 2, my = g_map_h / 2;
     for (int d = -6; d <= 6; ++d) {
         if (d == 0) continue;
         auto set_pix = [&](int x, int y) {
-            if (x < 0 || x >= kMapW || y < 0 || y >= kMapH) return;
-            uint8_t* p = canvas.data() + (y * kMapW + x) * 4;
+            if (x < 0 || x >= g_map_w || y < 0 || y >= g_map_h) return;
+            uint8_t* p = canvas.data() + (y * g_map_w + x) * 4;
             p[0] = p[1] = p[2] = 255; p[3] = 180;
         };
         set_pix(mx + d, my);
@@ -658,7 +687,7 @@ int main(int argc, char** argv) {
     // ── Redraw lambda ─────────────────────────────────────────────────────────
     g_redraw = [=]() {
         auto pixels = renderMap(*cur_lat, *cur_lon, *cur_zoom);
-        auto img = std::make_shared<ImageWidget>(std::move(pixels), kMapW, kMapH);
+        auto img = std::make_shared<ImageWidget>(std::move(pixels), g_map_w, g_map_h);
         map_container->clearChildren();
         map_container->addChild(img);
     };
@@ -685,8 +714,8 @@ int main(int argc, char** argv) {
 
         // Keep the pinch centre lat/lon fixed
         int oz = *cur_zoom;
-        double tx = lon2tx(*cur_lon, oz) + (cx - kMapW / 2.0) / kTileSize;
-        double ty = lat2ty(*cur_lat, oz) + (cy - kMapH / 2.0) / kTileSize;
+        double tx = lon2tx(*cur_lon, oz) + (cx - g_map_w / 2.0) / kTileSize;
+        double ty = lat2ty(*cur_lat, oz) + (cy - g_map_h / 2.0) / kTileSize;
         double ratio = static_cast<double>(1 << new_z) / (1 << oz);
         *cur_lon = tx2lon(lon2tx(*cur_lon, oz) + (tx - lon2tx(*cur_lon, oz)) * (1 - ratio), oz);
         *cur_lat = ty2lat(lat2ty(*cur_lat, oz) + (ty - lat2ty(*cur_lat, oz)) * (1 - ratio), oz);
@@ -701,8 +730,8 @@ int main(int argc, char** argv) {
         int    z  = *cur_zoom;
         double cx = lon2tx(*cur_lon, z);
         double cy = lat2ty(*cur_lat, z);
-        double ox = kMapW / 2.0 - cx * kTileSize;
-        double oy = kMapH / 2.0 - cy * kTileSize;
+        double ox = g_map_w / 2.0 - cx * kTileSize;
+        double oy = g_map_h / 2.0 - cy * kTileSize;
         double tile_x = (tx - ox) / kTileSize;
         double tile_y = (ty - oy) / kTileSize;
         double tap_lon = tx2lon(tile_x, z);
@@ -892,7 +921,7 @@ int main(int argc, char** argv) {
         std::make_shared<Spacer>(10, 0),
         status_lbl,
     });
-    toolbar->setFixedSize(0.0f, 48.0f);
+    toolbar->setFixedSize(0.0f, kToolbarH);
     toolbar->setPadding(9.0f);
     toolbar->setGap(0.0f);
     toolbar->setCrossAxisAlignment(CrossAxisAlignment::Center);
@@ -918,6 +947,15 @@ int main(int argc, char** argv) {
         [=](XBusClient& xbus) {
             XApplication::setTitle("Maps");
             g_xbus = &xbus;   // let pre-Run button handlers (GPS) reach the bus
+
+            // Size the canvas to the map area: the window below the toolbar
+            // (it was a fixed 1100x640 that left a strip of the window empty).
+            int win_w = 0, win_h = 0;
+            XApplication::windowSize(win_w, win_h);
+            if (win_w > 0 && win_h > static_cast<int>(kToolbarH)) {
+                g_map_w = win_w;
+                g_map_h = win_h - static_cast<int>(kToolbarH);
+            }
 
             // Initial render (uses disk cache + schedules missing tile fetches)
             g_redraw();
