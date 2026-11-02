@@ -672,6 +672,7 @@ int main(int argc, char** argv) {
         std::vector<std::shared_ptr<Widget>>{});
     map_container->setFlexGrow(1.0f);
     map_container->setBackgroundColor(Color{0.09f, 0.17f, 0.24f, 1.0f});
+    map_container->setKeepColors(true);   // the map is imagery: never theme-adapted
 
     // Zoom label (e.g. "z13") shown in toolbar
     auto zoom_label = std::make_shared<TextWidget>(
