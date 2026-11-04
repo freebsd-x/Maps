@@ -169,24 +169,6 @@ static void latlonToPixel(double lat, double lon, int z,
     py = static_cast<int>(origin_y + ty * kTileSize);
 }
 
-// ── Disk cache ────────────────────────────────────────────────────────────────
-
-static fs::path cacheRoot() {
-    const char* home = std::getenv("HOME");
-    return fs::path(home ? home : "/tmp") / ".freebsdx-maps-cache";
-}
-
-static fs::path tilePath(int z, int x, int y) {
-    return cacheRoot() / std::to_string(z)
-                       / std::to_string(x)
-                       / (std::to_string(y) + ".png");
-}
-
-static bool tileOnDisk(int z, int x, int y) {
-    std::error_code ec;   // no throwing: the sandbox can't even stat the cache
-    return fs::is_regular_file(tilePath(z, x, y), ec);
-}
-
 // ── PNG decode ────────────────────────────────────────────────────────────────
 
 // Decode a PNG file to RGBA (256×256×4). Returns empty on failure.
@@ -259,11 +241,8 @@ static TilePixels decodePngStream(FILE* fp) {
     return pixels;
 }
 
-static TilePixels decodePng(const std::string& path) {
-    return decodePngStream(std::fopen(path.c_str(), "rb"));
-}
-
-// A tile straight from the downloaded bytes (when it can't be cached on disk).
+// A tile from the downloaded bytes. (Keeping tiles on disk is xfetch's job: this
+// sandbox can't reach a cache directory.)
 static TilePixels decodePngMemory(std::string& body) {
     return decodePngStream(::fmemopen(body.data(), body.size(), "rb"));
 }
@@ -309,7 +288,7 @@ static bool httpGet(const std::string& url, std::string& body) {
 
 // ── Tile fetching ─────────────────────────────────────────────────────────────
 
-// Fetch tile from OSM, save to disk cache, decode, insert into memory cache.
+// Fetch tile from OSM, decode, insert into memory cache.
 // Runs in a background thread; posts the cache insert + g_redraw to the UI thread.
 static void fetchTile(TileKey key) {
     // Build OSM URL
@@ -323,21 +302,7 @@ static void fetchTile(TileKey key) {
         return;
     }
 
-    // Save to the disk cache if we can — inside the Capsicum sandbox the
-    // cache directory can't be created; the throwing create_directories()
-    // used to abort the whole app from this thread. Decode from memory then.
-    auto path = tilePath(key.z, key.x, key.y);
-    std::error_code ec;
-    fs::create_directories(path.parent_path(), ec);
-    bool cached = false;
-    if (!ec) {
-        std::ofstream f(path, std::ios::binary | std::ios::trunc);
-        f.write(body.data(), static_cast<std::streamsize>(body.size()));
-        cached = static_cast<bool>(f);
-    }
-
-    // Decode PNG
-    auto pixels = cached ? decodePng(path.string()) : decodePngMemory(body);
+    auto pixels = decodePngMemory(body);
 
     // The cache insert (which can evict a tile the frame is drawing) and the
     // redraw run on the UI thread, never alongside the frame.
@@ -355,7 +320,7 @@ static void fetchTile(TileKey key) {
     });
 }
 
-// Get tile pixels (from memory → disk → network). Returns nullptr if unavailable.
+// Get tile pixels (from memory → network). Returns nullptr if unavailable.
 // If fetching needed, spawns background thread and returns nullptr immediately.
 static const TilePixels* getTile(const TileKey& key) {
     // 1. Memory cache
@@ -364,17 +329,7 @@ static const TilePixels* getTile(const TileKey& key) {
         if (auto* p = lookupCache(key)) return p;
     }
 
-    // 2. Disk cache
-    if (tileOnDisk(key.z, key.x, key.y)) {
-        auto pixels = decodePng(tilePath(key.z, key.x, key.y).string());
-        if (!pixels.empty()) {
-            std::lock_guard<std::mutex> lk(g_cache_mutex);
-            insertCache(key, pixels);
-            return lookupCache(key);
-        }
-    }
-
-    // 3. Schedule network fetch (once per tile)
+    // 2. Schedule network fetch (once per tile)
     {
         std::lock_guard<std::mutex> lk(g_pending_mutex);
         if (g_pending.count(key)) return nullptr;
