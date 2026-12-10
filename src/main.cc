@@ -96,8 +96,8 @@ struct Poi {
 
 // ── Map state ─────────────────────────────────────────────────────────────────
 
-// The map canvas: the window's map area (set from the window size at start;
-// windows don't resize). Defaults only matter before the window exists.
+// The map canvas: the window's map area (set from the window size, at start and
+// as it's resized). Defaults only matter before the window exists.
 static int                g_map_w    = 1100;
 static int                g_map_h    = 640;
 static double             g_lat      = kDefaultLat;
@@ -897,6 +897,13 @@ int main(int argc, char** argv) {
     // ── Pre-load from argv[1]: treat as "lat,lon" or "place name" ─────────────
     std::string preload_query;
     if (argc >= 2) preload_query = argv[1];
+
+    XApplication::setOnResize([](int w, int h) {
+        if (h <= static_cast<int>(kToolbarH)) return;
+        g_map_w = w;
+        g_map_h = h - static_cast<int>(kToolbarH);
+        g_redraw();
+    });
 
     const int rc = XApplication::Run(root, "/tmp/freebsdx.sock", /*sandboxed=*/false,
                              /*is_shell=*/false,
