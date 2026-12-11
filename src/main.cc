@@ -11,7 +11,7 @@
 //   • In-memory tile cache (up to kMemCacheMax tiles)
 //   • Composite RGBA buffer: blit tiles → single ImageWidget (PDFViewer pattern)
 //   • Pan via GestureDetectorWidget onPan(dx,dy)
-//   • Pinch-to-zoom via GestureDetectorWidget onPinch(scale,dx,dy)
+//   • Pinch or wheel to zoom via GestureDetectorWidget onPinch / onWheel
 //   • Zoom buttons (integer snap) + keyboard +/-
 //   • Nominatim geocoding (OSM) for text search → fly-to animation
 //   • POI markers rendered as filled circles in the composite buffer
@@ -155,6 +155,8 @@ static double ty2lat(double y, int z) noexcept {
     double n = M_PI - 2.0 * M_PI * y / (1 << z);
     return 180.0 / M_PI * std::atan(0.5 * (std::exp(n) - std::exp(-n)));
 }
+
+static double wrapLon(double lon) noexcept { return lon - 360.0 * std::floor((lon + 180.0) / 360.0); }
 
 // Pixel coordinates of a lat/lon in the composite canvas
 static void latlonToPixel(double lat, double lon, int z,
@@ -654,31 +656,48 @@ int main(int argc, char** argv) {
         int z   = *cur_zoom;
         double s = 1.0 / (kTileSize * (1 << z));
         *cur_lon -= dx * s * 360.0;
-        *cur_lat  = ty2lat(lat2ty(*cur_lat, z) + dy * s * (1 << z), z);
+        *cur_lat  = ty2lat(lat2ty(*cur_lat, z) - dy / kTileSize, z);   // the map goes with the hand
         *cur_lat  = std::clamp(*cur_lat, -85.0511, 85.0511);
-        *cur_lon  = std::fmod(*cur_lon + 180.0, 360.0) - 180.0;
-        g_redraw();
+        *cur_lon  = wrapLon(*cur_lon);
+        requestRedraw();
     };
 
-    auto on_pinch = [=](float scale, float cx, float cy) {
-        if (std::abs(scale - 1.0f) < 0.01f) return;
-        // Zoom toward pinch centre
-        double factor = std::log2(static_cast<double>(scale));
-        int    new_z  = std::clamp(static_cast<int>(std::round(*cur_zoom + factor)),
-                                    kZoomMin, kZoomMax);
-        if (new_z == *cur_zoom) return;
-
-        // Keep the pinch centre lat/lon fixed
-        int oz = *cur_zoom;
-        double tx = lon2tx(*cur_lon, oz) + (cx - g_map_w / 2.0) / kTileSize;
-        double ty = lat2ty(*cur_lat, oz) + (cy - g_map_h / 2.0) / kTileSize;
-        double ratio = static_cast<double>(1 << new_z) / (1 << oz);
-        *cur_lon = tx2lon(lon2tx(*cur_lon, oz) + (tx - lon2tx(*cur_lon, oz)) * (1 - ratio), oz);
-        *cur_lat = ty2lat(lat2ty(*cur_lat, oz) + (ty - lat2ty(*cur_lat, oz)) * (1 - ratio), oz);
-
+    // To zoom level `new_z`, what's at (x, y) on the map staying there.
+    auto zoom_at = [=](int new_z, double x, double y) {
+        new_z = std::clamp(new_z, kZoomMin, kZoomMax);
+        const int oz = *cur_zoom;
+        if (new_z == oz) return;
+        const double dx = (x - g_map_w / 2.0) / kTileSize, dy = (y - g_map_h / 2.0) / kTileSize;
+        const double by = std::pow(2.0, new_z - oz);
+        *cur_lon = wrapLon(tx2lon((lon2tx(*cur_lon, oz) + dx) * by - dx, new_z));
+        *cur_lat = std::clamp(ty2lat((lat2ty(*cur_lat, oz) + dy) * by - dy, new_z), -85.0511, 85.0511);
         *cur_zoom = new_z;
         zoom_label->setText("z" + std::to_string(new_z));
-        g_redraw();
+        requestRedraw();
+    };
+
+    // A wheel's notch is a level. (A touchpad's many small turns come to as much.)
+    auto turned = std::make_shared<float>(0.0f);
+    auto turned_at = std::make_shared<std::chrono::steady_clock::time_point>();
+    auto on_wheel = [=](float amount, float x, float y) {
+        constexpr float kLevel = 10.0f;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - *turned_at > std::chrono::milliseconds(250)) *turned = amount > 0 ? kLevel : -kLevel;   // a new one
+        else *turned += amount;
+        *turned_at = now;
+        if (std::abs(*turned) < kLevel) return;
+        zoom_at(*cur_zoom + (*turned > 0 ? -1 : 1), x, y);
+        *turned = 0;
+    };
+
+    auto pinched = std::make_shared<float>(1.0f);   // since the last level
+    auto on_pinch = [=](float scale, float dx, float dy) {
+        if (dx != 0 || dy != 0) on_pan(dx, dy);
+        *pinched *= scale;
+        const int levels = static_cast<int>(std::round(std::log2(*pinched)));
+        if (levels == 0) return;
+        zoom_at(*cur_zoom + levels, g_map_w / 2.0, g_map_h / 2.0);
+        *pinched = 1.0f;
     };
 
     auto on_tap = [=](float tx, float ty) {
@@ -707,7 +726,7 @@ int main(int argc, char** argv) {
 
     // Gesture detector wraps the map container
     auto gesture = std::make_shared<GestureDetectorWidget>(
-        map_container, on_tap, on_pan, on_pinch);
+        map_container, on_tap, on_pan, on_pinch, on_wheel);
     gesture->setFlexGrow(1.0f);
 
     // ── Toolbar ───────────────────────────────────────────────────────────────
