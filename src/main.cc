@@ -801,6 +801,7 @@ int main(int argc, char** argv) {
             g_redraw();
         });
     zoom_in->setFixedSize(34.0f, 30.0f);
+    zoom_in->setAccessibilityLabel("Zoom in");   // (a screen reader can't say "+")
     zoom_in->setBackgroundColor(Color{0.20f, 0.22f, 0.26f, 1.0f});
 
     // Zoom - button
@@ -813,6 +814,7 @@ int main(int argc, char** argv) {
             g_redraw();
         });
     zoom_out->setFixedSize(34.0f, 30.0f);
+    zoom_out->setAccessibilityLabel("Zoom out");
     zoom_out->setBackgroundColor(Color{0.20f, 0.22f, 0.26f, 1.0f});
 
     // Clear pins button
@@ -877,6 +879,7 @@ int main(int argc, char** argv) {
             });
         });
     gps_btn->setFixedSize(36.0f, 30.0f);
+    gps_btn->setAccessibilityLabel("My location");
     gps_btn->setBackgroundColor(Color{0.16f, 0.18f, 0.20f, 0.75f});
 
     auto toolbar = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
