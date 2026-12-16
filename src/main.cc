@@ -1,30 +1,24 @@
-// Maps.xapp — Tile-based map for FreeBSD-X
+// Maps — OpenStreetMap's map, searching it, places kept, and measuring.
 //
-// Layout:
-//   Top toolbar (48px): search bar + Search button | + / - zoom | 📍 location pin
-//   Map area (flex):    GestureDetectorWidget wrapping a composited ImageWidget
-//
-// Features:
-//   • OSM slippy tiles fetched through com.freebsdx.Fetch (Maps is sandboxed;
-//     the xfetch daemon does the HTTPS and caches tiles on disk)
-//   • Disk cache at ~/.freebsdx-maps-cache/{z}/{x}/{y}.png
-//   • In-memory tile cache (up to kMemCacheMax tiles)
-//   • Composite RGBA buffer: blit tiles → single ImageWidget (PDFViewer pattern)
-//   • Pan via GestureDetectorWidget onPan(dx,dy)
-//   • Pinch or wheel to zoom via GestureDetectorWidget onPinch / onWheel
-//   • Zoom buttons (integer snap) + keyboard +/-
-//   • Nominatim geocoding (OSM) for text search → fly-to animation
-//   • POI markers rendered as filled circles in the composite buffer
-//   • GPS location pin placeholder (gray until com.freebsdx.GPS service exists)
-//   • User-Agent header required by OSM tile policy
+// Tiles and search answers come through com.freebsdx.Fetch: Maps is sandboxed, and xfetch
+// does the HTTPS and keeps tiles on the disk. The map is put together from them here, as
+// one picture. What a search says, distances and the places kept: places.h.
 
+#include "places.h"
+#include "xkit/app_settings.h"
+#include "xkit/clipboard.h"
 #include "xkit/widget.h"
 #include "xkit/application.h"
 #include "xkit/xbus_client.h"
 #include "shared/protocol.h"
 #include "xkit/fetch.h"
+#include "xrender/font_manager.h"
 #include <png.h>
+#include <chrono>
+#include <map>
 #include <memory>
+#include <optional>
+#include <utility>
 #include <string>
 #include <vector>
 #include <cstring>
@@ -33,19 +27,14 @@
 #include <cmath>
 #include <algorithm>
 #include <functional>
-#include <atomic>
 #include <thread>
 #include <mutex>
 #include <unordered_map>
-#include <filesystem>
-#include <fstream>
 #include <sstream>
-#include <iostream>
 #include <list>
 
 using namespace fbx::xkit;
 using namespace fbx::shared;
-namespace fs = std::filesystem;
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -57,12 +46,8 @@ static constexpr int    kMemCacheMax   = 256;   // max decoded tiles in memory
 static constexpr double kDefaultLat    = 48.8566;  // Paris
 static constexpr double kDefaultLon    = 2.3522;
 static constexpr int    kDefaultZoom   = 12;
-static constexpr double kAnimSteps     = 20.0;  // fly-to animation frames
 
 static const char* kTileUrlFmt     = "https://tile.openstreetmap.org/%d/%d/%d.png";
-static const char* kNominatimUrlFmt =
-    "https://nominatim.openstreetmap.org/search?q=%s&format=json&limit=1&"
-    "accept-language=en";
 // IP-based geolocation fallback (free, no key, HTTP-only on the free tier). Only
 // used when the GPS service has no fix AND the user has opted in — see
 // ipGeoEnabled(). Sending the client IP to a third party is the inherent cost of
@@ -134,10 +119,6 @@ static void requestRedraw() {
         if (g_redraw) g_redraw();
     });
 }
-
-// XBus client, set inside the Run() init lambda so button handlers created before
-// Run() (e.g. the GPS button) can reach the bus. Null until the app is running.
-static XBusClient*             g_xbus = nullptr;
 
 // ── Helpers: coordinate math ──────────────────────────────────────────────────
 
@@ -517,10 +498,8 @@ static std::vector<uint8_t> renderMap(double lat, double lon, int zoom) {
     return canvas;
 }
 
-// ── Nominatim geocoding ───────────────────────────────────────────────────────
+// ── Asking where things are ──────────────────────────────────────────────────
 
-// Very lightweight JSON extraction — parses first lat/lon from Nominatim response.
-// Example input: [{"lat":"48.8566","lon":"2.3522","display_name":"Paris, France"...}]
 // IP geolocation is opt-in: enabled when $FREEBSDX_MAPS_IP_GEO is set to a
 // non-empty value other than "0"/"false". Default off (no surprise external call).
 static bool ipGeoEnabled() {
@@ -529,73 +508,25 @@ static bool ipGeoEnabled() {
 }
 
 // Parse ip-api.com/json: {"status":"success",...,"lat":48.85,"lon":2.35,"city":"…"}.
-// Note values are JSON numbers (unquoted), unlike Nominatim's quoted strings.
-static bool parseIpApi(const std::string& json,
-                       double& out_lat, double& out_lon, std::string& out_city) {
+static bool parseIpApi(const std::string& json, double& out_lat, double& out_lon) {
     if (json.find("\"success\"") == std::string::npos) return false;   // status != success
-    auto extractNum = [&](const char* key, double& out) -> bool {
-        std::string k = std::string("\"") + key + "\":";
-        auto pos = json.find(k);
+    auto number = [&](const char* key, double& out) {
+        const std::string k = std::string("\"") + key + "\":";
+        const auto pos = json.find(k);
         if (pos == std::string::npos) return false;
-        pos += k.size();
-        while (pos < json.size() && json[pos] == ' ') ++pos;
-        size_t end = pos;
-        while (end < json.size()) {
-            char c = json[end];
-            if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' ||
-                c == 'e' || c == 'E') ++end;
-            else break;
-        }
-        if (end == pos) return false;
-        try { out = std::stod(json.substr(pos, end - pos)); } catch (...) { return false; }
-        return true;
+        char* end = nullptr;
+        out = std::strtod(json.c_str() + pos + k.size(), &end);
+        return end != json.c_str() + pos + k.size() && std::isfinite(out);
     };
-    if (!extractNum("lat", out_lat) || !extractNum("lon", out_lon)) return false;
-    // City is a quoted string; best-effort.
-    std::string k = "\"city\":\"";
-    if (auto pos = json.find(k); pos != std::string::npos) {
-        pos += k.size();
-        if (auto e = json.find('"', pos); e != std::string::npos)
-            out_city = json.substr(pos, e - pos);
-    }
-    return true;
-}
-
-static bool parseNominatim(const std::string& json,
-                            double& out_lat, double& out_lon,
-                            std::string& out_name) {
-    // Find first "lat":"..."
-    auto extract = [&](const char* key) -> std::string {
-        std::string k = std::string("\"") + key + "\":\"";
-        auto pos = json.find(k);
-        if (pos == std::string::npos) return {};
-        pos += k.size();
-        auto end = json.find('"', pos);
-        if (end == std::string::npos) return {};
-        return json.substr(pos, end - pos);
-    };
-    std::string lat_s = extract("lat");
-    std::string lon_s = extract("lon");
-    std::string name  = extract("display_name");
-    if (lat_s.empty() || lon_s.empty()) return false;
-    try {
-        out_lat = std::stod(lat_s);
-        out_lon = std::stod(lon_s);
-    } catch (...) { return false; }
-    // Truncate display_name at first comma
-    auto comma = name.find(',');
-    out_name = (comma != std::string::npos) ? name.substr(0, comma) : name;
-    return true;
+    return number("lat", out_lat) && number("lon", out_lon) && std::fabs(out_lat) <= 85 && std::fabs(out_lon) <= 180;
 }
 
 // URL-encode a query string (encode everything except unreserved chars).
 static std::string urlEncode(const std::string& s) {
     std::string result;
-    result.reserve(s.size() * 3);
-    for (unsigned char c : s) {
-        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-            result += static_cast<char>(c);
-        } else {
+    for (const unsigned char c : s) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') result += static_cast<char>(c);
+        else {
             char hex[4];
             std::snprintf(hex, sizeof(hex), "%%%02X", c);
             result += hex;
@@ -604,402 +535,536 @@ static std::string urlEncode(const std::string& s) {
     return result;
 }
 
-// ── Main ──────────────────────────────────────────────────────────────────────
+// "ko,en": names in the user's language, then in English.
+static std::string language() {
+    for (const char* v : {"LC_ALL", "LC_MESSAGES", "LANG"})
+        if (const char* e = std::getenv(v); e && *e) {
+            const std::string two(e, std::min<size_t>(2, std::strlen(e)));
+            if (two.size() == 2 && std::islower(static_cast<unsigned char>(two[0])) && std::islower(static_cast<unsigned char>(two[1])) && two != "en") return two + ",en";
+            break;
+        }
+    return "en";
+}
 
-int main(int argc, char** argv) {
+// ── The window ───────────────────────────────────────────────────────────────
 
-    // ── State ─────────────────────────────────────────────────────────────────
-    auto cur_lat     = std::make_shared<double>(kDefaultLat);
-    auto cur_lon     = std::make_shared<double>(kDefaultLon);
-    auto cur_zoom    = std::make_shared<int>(kDefaultZoom);
-    auto is_syncing  = std::make_shared<std::atomic<bool>>(false);
-    auto status_text = std::make_shared<std::string>("");
-    // GPS: placeholder coordinates (0 = no fix)
-    auto gps_lat     = std::make_shared<double>(0.0);
-    auto gps_lon     = std::make_shared<double>(0.0);
-    auto gps_fix     = std::make_shared<bool>(false);
+namespace {
 
-    // ── Root layout ───────────────────────────────────────────────────────────
-    //   FlexColumn
-    //   ├── toolbar (FlexRow, fixed 48px)
-    //   └── map area (flex, GestureDetector → map_container → ImageWidget)
+using Widgets = std::vector<std::shared_ptr<Widget>>;
+constexpr Color kText{0.94f, 0.95f, 0.98f, 1.0f}, kDim{0.62f, 0.66f, 0.76f, 1.0f}, kCard{0.14f, 0.16f, 0.23f, 1.0f}, kField{0.16f, 0.19f, 0.26f, 1.0f},
+                kKey{0.2f, 0.22f, 0.3f, 1.0f}, kBlue{0.2f, 0.36f, 0.66f, 1.0f};
+constexpr int    kPanelW = 290;
+constexpr size_t kMostKept = 40, kMostPoints = 200;
 
-    // Map container (replaced on each redraw)
-    auto map_container = std::make_shared<FlexColumn>(
-        std::vector<std::shared_ptr<Widget>>{});
-    map_container->setFlexGrow(1.0f);
-    map_container->setBackgroundColor(Color{0.09f, 0.17f, 0.24f, 1.0f});
-    map_container->setKeepColors(true);   // the map is imagery: never theme-adapted
+class Maps {
+public:
+    std::shared_ptr<Widget> build() {
+        map_ = std::make_shared<FlexColumn>(Widgets{});
+        map_->setFlexGrow(1.0f);
+        map_->setBackgroundColor({0.09f, 0.17f, 0.24f, 1.0f});
+        map_->setKeepColors(true);                          // the map is imagery: never theme-adapted
+        auto gesture = std::make_shared<GestureDetectorWidget>(map_, [this](float x, float y) { tapped(x, y); }, [this](float dx, float dy) { pan(dx, dy); },
+                                                               [this](float s, float dx, float dy) { pinch(s, dx, dy); }, [this](float a, float x, float y) { wheel(a, x, y); });
+        gesture->setFlexGrow(1.0f);
+        scale_ = label("", 11.0f, {0.1f, 0.1f, 0.12f, 1.0f}, 600);
+        auto scale = std::make_shared<FlexRow>(Widgets{scale_});
+        auto credit = std::make_shared<FlexRow>(Widgets{label("© OpenStreetMap contributors", 11.0f, {0.1f, 0.1f, 0.12f, 1.0f})});   // (its licence asks for this)
+        for (const auto& b : {scale, credit}) {
+            b->setPadding(4);
+            b->setBackgroundColor({1.0f, 1.0f, 1.0f, 0.75f});
+            b->setKeepColors(true);
+        }
+        scale->setStackAnchor(StackAnchor::BottomLeft);
+        credit->setStackAnchor(StackAnchor::BottomRight);
+        auto area = std::make_shared<StackWidget>(Widgets{gesture, scale, credit});
+        area->setFlexGrow(1.0f);
 
-    // Zoom label (e.g. "z13") shown in toolbar
-    auto zoom_label = std::make_shared<TextWidget>(
-        "z" + std::to_string(kDefaultZoom), 11.0f);
-    zoom_label->setColor(Color{0.6f, 0.6f, 0.6f, 1.0f});
-    zoom_label->setFixedSize(28.0f, 20.0f);
+        find_ = field("Search for a place, or 37.5665, 126.978", 0);
+        find_->setFlexGrow(1.0f);
+        find_->setOnSubmit([this](const std::string& q) { XApplication::post([this, q] { search(q); }); });
+        zoom_text_ = label(std::to_string(g_zoom), 13.0f, kDim);
+        auto in = button("+", [this] { zoomAt(g_zoom + 1, g_map_w / 2.0, g_map_h / 2.0); }), out = button("−", [this] { zoomAt(g_zoom - 1, g_map_w / 2.0, g_map_h / 2.0); });
+        in->setAccessibilityLabel("Zoom in");                // (a screen reader can't say "+")
+        out->setAccessibilityLabel("Zoom out");
+        measure_ = button("Measure", [this] { XApplication::post([this] { measuring(!measuring_); }); });
+        auto places = button("Places", [this] { XApplication::post([this] { panel(!panel_on_); AppSettings::save("panel", panel_on_ ? "on" : "off"); }); });
+        auto top = std::make_shared<FlexRow>(Widgets{find_, button("Search", [this] { search(find_->text()); }, kBlue), out, zoom_text_, in, button("My Location", [this] { myPlace(); }), measure_, places});
+        top->setFixedSize(0, kToolbarH);
+        top->setPadding(6);
+        top->setGap(6);
+        top->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        top->setBackgroundColor({0.1f, 0.12f, 0.18f, 1.0f});
 
-    // Status label (geocoding results / errors)
-    auto status_lbl = std::make_shared<TextWidget>("", 11.0f);
-    status_lbl->setColor(Color{0.65f, 0.65f, 0.55f, 1.0f});
-    status_lbl->setFlexGrow(0.0f);
+        side_ = std::make_shared<FlexColumn>();
+        side_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        side_->setPadding(12);
+        side_->setGap(6);
+        side_scroll_ = std::make_shared<ScrollViewWidget>(side_);
+        side_scroll_->setFixedSize(kPanelW, 0);
+        under_ = std::make_shared<FlexRow>(Widgets{area, side_scroll_});
+        under_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        under_->setFlexGrow(1.0f);
+        area_ = area;
+        auto root = std::make_shared<FlexColumn>(Widgets{top, under_});
+        root->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        root->setBackgroundColor({0.08f, 0.1f, 0.14f, 1.0f});
+        g_redraw = [this] { redraw(); };
+        fillSide();
+        return root;
+    }
 
-    // ── Redraw lambda ─────────────────────────────────────────────────────────
-    g_redraw = [=]() {
-        auto pixels = renderMap(*cur_lat, *cur_lon, *cur_zoom);
-        auto img = std::make_shared<ImageWidget>(std::move(pixels), g_map_w, g_map_h);
-        map_container->clearChildren();
-        map_container->addChild(img);
-    };
+    void start(XBusClient& bus, const std::string& query) {
+        XApplication::setTitle("Maps");
+        int w = 0, h = 0;
+        XApplication::windowSize(w, h);
+        resized(w > 0 ? w : 800, h > 0 ? h : 600);
+        AppSettings::load("view", [this, query](const std::string& v) {
+            double lat = 0, lon = 0;
+            int z = 0;
+            if (!query.empty() || std::sscanf(v.c_str(), "%lf %lf %d", &lat, &lon, &z) != 3 || !(std::fabs(lat) <= 85.06) || !(std::fabs(lon) <= 180) || z < kZoomMin || z > kZoomMax) return;
+            g_lat = lat, g_lon = lon, g_zoom = z;
+            moved();
+        });
+        AppSettings::load("panel", [this](const std::string& v) { panel(v != "off"); });
+        for (size_t i = 0; i < kMostKept; ++i)
+            AppSettings::load("place" + std::to_string(i), [this, i](const std::string& v) {
+                if (auto k = places::fromLine(v)) { kept_[i] = std::move(*k); later(); }
+            });
+        // com.freebsdx.GPS LocationUpdate: two little-endian doubles (lat, lon).
+        bus.OnBroadcast([this](const XBusMessage& m) {
+            if (std::strcmp(m.service_name_, "com.freebsdx.GPS") != 0 || m.opcode_ != 0x01) return;
+            places::Point p;
+            std::memcpy(&p.lat, m.payload_, sizeof(p.lat));
+            std::memcpy(&p.lon, m.payload_ + 8, sizeof(p.lon));
+            here(p);
+        });
+        if (!query.empty()) { find_->setText(query); search(query); }
+    }
 
-    // ── Gesture callbacks ─────────────────────────────────────────────────────
-    auto on_pan = [=](float dx, float dy) {
-        // Convert pixel delta to lon/lat delta
-        int z   = *cur_zoom;
-        double s = 1.0 / (kTileSize * (1 << z));
-        *cur_lon -= dx * s * 360.0;
-        *cur_lat  = ty2lat(lat2ty(*cur_lat, z) - dy / kTileSize, z);   // the map goes with the hand
-        *cur_lat  = std::clamp(*cur_lat, -85.0511, 85.0511);
-        *cur_lon  = wrapLon(*cur_lon);
+    void resized(int w, int h) {
+        win_w_ = w;
+        if (h <= static_cast<int>(kToolbarH)) return;
+        g_map_h = h - static_cast<int>(kToolbarH);
+        g_map_w = std::max(80, w - (panel_on_ ? kPanelW : 0));
+        redraw();
+    }
+
+    // Esc: no more measuring; + and − by the keyboard.
+    bool key(const InputMessage& e) {
+        if (e.type_ != InputEventType::KeyPress || e.value_b_ == 0) return false;
+        if (e.value_a_ == 1 && measuring_) { measuring(false); return true; }
+        if (e.value_a_ == 1 && chosen_) { chosen_.reset(); fillSide(); requestRedraw(); return true; }
+        if (!(e.modifiers_ & 2u)) return false;
+        if (e.value_a_ == 13) zoomAt(g_zoom + 1, g_map_w / 2.0, g_map_h / 2.0);
+        else if (e.value_a_ == 12) zoomAt(g_zoom - 1, g_map_w / 2.0, g_map_h / 2.0);
+        else return false;
+        return true;
+    }
+
+private:
+    static std::shared_ptr<TextWidget> label(const std::string& s, float size, Color c, uint32_t weight = 400) {
+        auto t = std::make_shared<TextWidget>(s, size);
+        t->setColor(c);
+        t->setFontWeight(weight);
+        return t;
+    }
+    static std::shared_ptr<ButtonWidget> button(const std::string& s, std::function<void()> f, Color back = kKey) {
+        auto b = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(s, 13.0f), std::move(f));
+        b->setPadding(8);
+        b->setBackgroundColor(back);
+        b->setBorderRadius(8);
+        return b;
+    }
+    static std::shared_ptr<TextInputWidget> field(const std::string& hint, float w) {
+        auto f = std::make_shared<TextInputWidget>("");
+        f->setPlaceholder(hint);
+        f->setAccessibilityLabel(hint);
+        f->setFontSize(13.0f);
+        f->setFixedSize(w, 34.0f);
+        f->setPadding(8);
+        f->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        f->setBackgroundColor(kField);
+        f->setBorderRadius(8);
+        return f;
+    }
+    static std::shared_ptr<FlexRow> row(Widgets in) {
+        auto r = std::make_shared<FlexRow>(std::move(in));
+        r->setGap(6);
+        r->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        return r;
+    }
+    // Cut to what fits the panel.
+    static std::string fits(const std::string& s, float size, float room) {
+        auto wide = [&](const std::string& t) { return fbx::xrender::FontManager::measureText(t, size * textScale()); };
+        if (wide(s) <= room) return s;
+        std::string t = s;
+        while (!t.empty() && wide(t + "…") > room) {
+            while (!t.empty() && (static_cast<unsigned char>(t.back()) & 0xC0) == 0x80) t.pop_back();
+            if (!t.empty()) t.pop_back();
+        }
+        return t + "…";
+    }
+    // Several things may ask for it at once.
+    void later() {
+        if (std::exchange(side_soon_, true)) return;
+        XApplication::post([this] { side_soon_ = false; fillSide(); requestRedraw(); });
+    }
+
+    // ── The map ──────────────────────────────────────────────────────────────
+
+    void redraw() {
+        g_pois.clear();
+        for (const auto& [i, k] : kept_) g_pois.push_back({k.at.lat, k.at.lon, k.name, 235, 150, 30});
+        for (const auto& f : found_) g_pois.push_back({f.at.lat, f.at.lon, f.name, 80, 140, 220});
+        if (here_) g_pois.push_back({here_->lat, here_->lon, "", 60, 180, 80});
+        if (chosen_) g_pois.push_back({chosen_->at.lat, chosen_->at.lon, chosen_->name, 220, 50, 50});
+        const double per_pixel = 156543.03392 * std::cos(g_lat * M_PI / 180) / (1 << g_zoom);
+        const auto s = places::scale(per_pixel, 130);
+        scale_->setText(s.metres >= 1000 ? std::to_string(static_cast<int>(s.metres / 1000)) + " km" : std::to_string(static_cast<int>(s.metres)) + " m");
+        auto pixels = renderMap(g_lat, g_lon, g_zoom);
+        drawMeasure(pixels);
+        // The scale's line, above its words.
+        for (int x = 6; x < 6 + static_cast<int>(s.pixels) && x < g_map_w; ++x)
+            for (int y = g_map_h - 30; y < g_map_h - 26; ++y) if (y >= 0) paint(pixels, x, y, y == g_map_h - 30 || y == g_map_h - 27 ? 255 : 20);
+        map_->clearChildren();
+        map_->addChild(std::make_shared<ImageWidget>(std::move(pixels), g_map_w, g_map_h));
+        zoom_text_->setText(std::to_string(g_zoom));
+        XApplication::requestFrame();
+    }
+    static void paint(std::vector<uint8_t>& px, int x, int y, uint8_t grey) {
+        uint8_t* p = px.data() + (static_cast<size_t>(y) * static_cast<size_t>(g_map_w) + static_cast<size_t>(x)) * 4;
+        p[0] = p[1] = p[2] = grey;
+        p[3] = 255;
+    }
+    void drawMeasure(std::vector<uint8_t>& px) const {
+        const double cx = lon2tx(g_lon, g_zoom), cy = lat2ty(g_lat, g_zoom);
+        auto at = [&](places::Point p) { int x = 0, y = 0; latlonToPixel(p.lat, p.lon, g_zoom, cx, cy, x, y); return std::pair{x, y}; };
+        for (size_t i = 1; i < points_.size(); ++i) {
+            auto [x0, y0] = at(points_[i - 1]);
+            auto [x1, y1] = at(points_[i]);
+            // Only the part in view: a line can be a million pixels long.
+            double t0 = 0, t1 = 1;
+            const double dx = x1 - x0, dy = y1 - y0;
+            bool seen = true;
+            for (const auto& [p, q] : {std::pair<double, double>{-dx, x0 + 4.0}, {dx, g_map_w + 4.0 - x0}, {-dy, y0 + 4.0}, {dy, g_map_h + 4.0 - y0}}) {
+                if (p == 0) { if (q < 0) seen = false; }
+                else if (p < 0) t0 = std::max(t0, q / p);
+                else t1 = std::min(t1, q / p);
+            }
+            if (!seen || t0 > t1) continue;
+            const int steps = std::max(1, static_cast<int>(std::hypot(dx, dy) * (t1 - t0)));
+            for (int k = 0; k <= steps; ++k) {
+                const double t = t0 + (t1 - t0) * k / steps;
+                drawCircle(px, g_map_w, g_map_h, static_cast<int>(x0 + dx * t), static_cast<int>(y0 + dy * t), 1, 200, 30, 90);
+            }
+        }
+        for (const auto& p : points_) {
+            const auto [x, y] = at(p);
+            if (x < -10 || y < -10 || x > g_map_w + 10 || y > g_map_h + 10) continue;
+            drawCircle(px, g_map_w, g_map_h, x, y, 6, 255, 255, 255);
+            drawCircle(px, g_map_w, g_map_h, x, y, 4, 200, 30, 90);
+        }
+    }
+    void moved() {
+        char s[64];
+        std::snprintf(s, sizeof(s), "%.6f %.6f %d", g_lat, g_lon, g_zoom);
+        AppSettings::save("view", s);
         requestRedraw();
-    };
-
-    // To zoom level `new_z`, what's at (x, y) on the map staying there.
-    auto zoom_at = [=](int new_z, double x, double y) {
-        new_z = std::clamp(new_z, kZoomMin, kZoomMax);
-        const int oz = *cur_zoom;
-        if (new_z == oz) return;
-        const double dx = (x - g_map_w / 2.0) / kTileSize, dy = (y - g_map_h / 2.0) / kTileSize;
-        const double by = std::pow(2.0, new_z - oz);
-        *cur_lon = wrapLon(tx2lon((lon2tx(*cur_lon, oz) + dx) * by - dx, new_z));
-        *cur_lat = std::clamp(ty2lat((lat2ty(*cur_lat, oz) + dy) * by - dy, new_z), -85.0511, 85.0511);
-        *cur_zoom = new_z;
-        zoom_label->setText("z" + std::to_string(new_z));
-        requestRedraw();
-    };
-
+    }
+    void pan(float dx, float dy) {
+        ++flight_;
+        g_lon = wrapLon(g_lon - dx / (kTileSize * static_cast<double>(1 << g_zoom)) * 360.0);
+        g_lat = std::clamp(ty2lat(lat2ty(g_lat, g_zoom) - dy / kTileSize, g_zoom), -85.0511, 85.0511);   // the map goes with the hand
+        moved();
+    }
+    // To zoom level `z`, what's at (x, y) on the map staying there.
+    void zoomAt(int z, double x, double y) {
+        ++flight_;
+        z = std::clamp(z, kZoomMin, kZoomMax);
+        if (z == g_zoom) return;
+        const double dx = (x - g_map_w / 2.0) / kTileSize, dy = (y - g_map_h / 2.0) / kTileSize, by = std::pow(2.0, z - g_zoom);
+        const double lon = wrapLon(tx2lon((lon2tx(g_lon, g_zoom) + dx) * by - dx, z));
+        g_lat = std::clamp(ty2lat((lat2ty(g_lat, g_zoom) + dy) * by - dy, z), -85.0511, 85.0511);
+        g_lon = lon;
+        g_zoom = z;
+        moved();
+    }
     // A wheel's notch is a level. (A touchpad's many small turns come to as much.)
-    auto turned = std::make_shared<float>(0.0f);
-    auto turned_at = std::make_shared<std::chrono::steady_clock::time_point>();
-    auto on_wheel = [=](float amount, float x, float y) {
+    void wheel(float amount, float x, float y) {
         constexpr float kLevel = 10.0f;
         const auto now = std::chrono::steady_clock::now();
-        if (now - *turned_at > std::chrono::milliseconds(250)) *turned = amount > 0 ? kLevel : -kLevel;   // a new one
-        else *turned += amount;
-        *turned_at = now;
-        if (std::abs(*turned) < kLevel) return;
-        zoom_at(*cur_zoom + (*turned > 0 ? -1 : 1), x, y);
-        *turned = 0;
-    };
-
-    auto pinched = std::make_shared<float>(1.0f);   // since the last level
-    auto on_pinch = [=](float scale, float dx, float dy) {
-        if (dx != 0 || dy != 0) on_pan(dx, dy);
-        *pinched *= scale;
-        const int levels = static_cast<int>(std::round(std::log2(*pinched)));
+        if (now - turned_at_ > std::chrono::milliseconds(250)) turned_ = amount > 0 ? kLevel : -kLevel;   // a new one
+        else turned_ += amount;
+        turned_at_ = now;
+        if (std::abs(turned_) < kLevel) return;
+        zoomAt(g_zoom + (turned_ > 0 ? -1 : 1), x, y);
+        turned_ = 0;
+    }
+    void pinch(float scale, float dx, float dy) {
+        if (dx != 0 || dy != 0) pan(dx, dy);
+        pinched_ *= scale;
+        const int levels = static_cast<int>(std::round(std::log2(pinched_)));
         if (levels == 0) return;
-        zoom_at(*cur_zoom + levels, g_map_w / 2.0, g_map_h / 2.0);
-        *pinched = 1.0f;
-    };
-
-    auto on_tap = [=](float tx, float ty) {
-        // Tap: drop a temporary POI marker at the tapped location
-        int    z  = *cur_zoom;
-        double cx = lon2tx(*cur_lon, z);
-        double cy = lat2ty(*cur_lat, z);
-        double ox = g_map_w / 2.0 - cx * kTileSize;
-        double oy = g_map_h / 2.0 - cy * kTileSize;
-        double tile_x = (tx - ox) / kTileSize;
-        double tile_y = (ty - oy) / kTileSize;
-        double tap_lon = tx2lon(tile_x, z);
-        double tap_lat = ty2lat(tile_y, z);
-        tap_lat = std::clamp(tap_lat, -85.0511, 85.0511);
-        // Drop a yellow POI at the tap position
-        Poi poi;
-        poi.lat = tap_lat;
-        poi.lon = tap_lon;
-        poi.name = std::to_string(tap_lat).substr(0, 7) + ", " +
-                   std::to_string(tap_lon).substr(0, 7);
-        poi.r = 240; poi.g = 180; poi.b = 40;
-        g_pois.push_back(poi);
-        status_lbl->setText("Pin: " + poi.name);
-        g_redraw();
-    };
-
-    // Gesture detector wraps the map container
-    auto gesture = std::make_shared<GestureDetectorWidget>(
-        map_container, on_tap, on_pan, on_pinch, on_wheel);
-    gesture->setFlexGrow(1.0f);
-
-    // ── Toolbar ───────────────────────────────────────────────────────────────
-    auto search_input = std::make_shared<TextInputWidget>();
-    search_input->setPlaceholder("Search place…");
-    search_input->setFontSize(13.0f);
-    search_input->setFixedSize(0.0f, 30.0f);
-    search_input->setFlexGrow(1.0f);
-
-    auto search_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>("Search", 12.0f),
-        [=]() {
-            std::string q = search_input->getText();
-            if (q.empty()) return;
-            status_lbl->setText("Searching…");
-            std::thread([=]() {
-                char url[512];
-                std::snprintf(url, sizeof(url), kNominatimUrlFmt,
-                              urlEncode(q).c_str());
-                // Only the network work happens on this thread: every change to
-                // the map state or the widgets is posted to the UI thread
-                // (changing them here raced the frame and corrupted the heap).
-                std::string body;
-                if (!httpGet(url, body)) {
-                    XApplication::post([=] { status_lbl->setText("Network error"); });
-                    return;
-                }
-                double rlat, rlon;
-                std::string rname;
-                if (!parseNominatim(body, rlat, rlon, rname)) {
-                    XApplication::post([=] { status_lbl->setText("Not found: " + q); });
-                    return;
-                }
-                // Fly-to: animate in kAnimSteps increments (each step on the UI thread)
-                auto from = std::make_shared<std::pair<double, double>>();
-                XApplication::post([=] { *from = {*cur_lat, *cur_lon}; });
-                std::this_thread::sleep_for(std::chrono::milliseconds(30));
-                for (int i = 1; i <= static_cast<int>(kAnimSteps); ++i) {
-                    double t = i / kAnimSteps;
-                    // Ease-in-out cubic
-                    double ease = t < 0.5 ? 4 * t * t * t
-                                          : 1 - std::pow(-2 * t + 2, 3) / 2;
-                    XApplication::post([=] {
-                        *cur_lat = from->first + (rlat - from->first) * ease;
-                        *cur_lon = from->second + (rlon - from->second) * ease;
-                        g_redraw();
-                    });
-                    std::this_thread::sleep_for(std::chrono::milliseconds(30));
-                }
-                XApplication::post([=] {
-                    // Drop a POI at the result
-                    Poi poi;
-                    poi.lat = rlat; poi.lon = rlon; poi.name = rname;
-                    poi.r = 80; poi.g = 160; poi.b = 220;
-                    g_pois.push_back(poi);
-                    status_lbl->setText(rname);
-                    zoom_label->setText("z" + std::to_string(*cur_zoom));
-                    g_redraw();
+        zoomAt(g_zoom + levels, g_map_w / 2.0, g_map_h / 2.0);
+        pinched_ = 1.0f;
+    }
+    // There: slowly if it's near, at once if not (no need to load what's in between).
+    void go(places::Point to, int zoom) {
+        const uint64_t mine = ++flight_;
+        to.lat = std::clamp(to.lat, -85.0511, 85.0511);
+        const double dx = (lon2tx(to.lon, g_zoom) - lon2tx(g_lon, g_zoom)) * kTileSize, dy = (lat2ty(to.lat, g_zoom) - lat2ty(g_lat, g_zoom)) * kTileSize;
+        if (zoom != g_zoom || std::fabs(dx) > g_map_w * 1.5 || std::fabs(dy) > g_map_h * 1.5) {
+            g_lat = to.lat, g_lon = wrapLon(to.lon), g_zoom = zoom;
+            moved();
+            return;
+        }
+        const places::Point from{g_lat, g_lon};
+        std::thread([this, mine, from, to] {
+            for (int i = 1; i <= 14; ++i) {
+                const double t = i / 14.0, ease = t < 0.5 ? 4 * t * t * t : 1 - std::pow(-2 * t + 2, 3) / 2;
+                XApplication::post([=, this] {
+                    if (flight_ != mine) return;             // (the hand has taken over)
+                    g_lat = from.lat + (to.lat - from.lat) * ease;
+                    g_lon = wrapLon(from.lon + (to.lon - from.lon) * ease);
+                    moved();
                 });
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+        }).detach();
+    }
+
+    void tapped(float x, float y) {
+        const double tx = (x - g_map_w / 2.0) / kTileSize + lon2tx(g_lon, g_zoom), ty = (y - g_map_h / 2.0) / kTileSize + lat2ty(g_lat, g_zoom);
+        const places::Point p{std::clamp(ty2lat(ty, g_zoom), -85.0511, 85.0511), wrapLon(tx2lon(tx, g_zoom))};
+        if (measuring_) { if (points_.size() < kMostPoints) points_.push_back(p); }
+        else {
+            // On a pin: that one. Else there.
+            chosen_ = places::Found{"", "", p, p, p};
+            double best = 14;
+            auto near = [&](const std::string& name, const std::string& detail, places::Point at) {
+                int px = 0, py = 0;
+                latlonToPixel(at.lat, at.lon, g_zoom, lon2tx(g_lon, g_zoom), lat2ty(g_lat, g_zoom), px, py);
+                const double d = std::hypot(x - px, y - (py - 10));
+                if (d < best) { best = d; chosen_ = places::Found{name, detail, at, at, at}; }
+            };
+            for (const auto& [i, k] : kept_) near(k.name, "", k.at);
+            for (const auto& f : found_) near(f.name, f.detail, f.at);
+            if (!panel_on_) panel(true);
+        }
+        later();
+    }
+
+    // ── Searching ────────────────────────────────────────────────────────────
+
+    void note(const std::string& s) { said_ = s; later(); }
+    void search(const std::string& words) {
+        const size_t a = words.find_first_not_of(' ');
+        if (a == std::string::npos) return;
+        const std::string q = words.substr(a, 200);
+        if (!panel_on_) panel(true);
+        if (const auto p = places::typed(q)) {
+            found_.clear();
+            chosen_ = places::Found{"", "", *p, *p, *p};
+            note("");
+            go(*p, std::max(g_zoom, 14));
+            return;
+        }
+        note("Searching…");
+        const uint64_t mine = ++asked_;
+        std::thread([this, q, mine] {
+            std::string body;
+            const bool came = httpGet("https://nominatim.openstreetmap.org/search?q=" + urlEncode(q) + "&format=json&limit=10&accept-language=" + language(), body);
+            const auto r = came ? places::read(body) : std::nullopt;
+            XApplication::post([this, r, q, mine] {
+                if (mine != asked_) return;                   // (something else was looked for since)
+                found_ = r.value_or(std::vector<places::Found>{});
+                looked_for_ = q;
+                chosen_.reset();
+                note(!r ? "The search can't be reached. Is the computer online?" : found_.empty() ? "Nothing found for “" + q + "”." : "");
+                if (!found_.empty()) pick(found_[0]);
+            });
+        }).detach();
+    }
+    void pick(const places::Found& f) {
+        chosen_ = f;
+        const bool point = f.least.lat == f.most.lat && f.least.lon == f.most.lon;
+        go(point ? f.at : places::Point{(f.least.lat + f.most.lat) / 2, (f.least.lon + f.most.lon) / 2}, point ? std::max(g_zoom, 16) : places::zoomFor(f, g_map_w, g_map_h, 17));
+        later();
+    }
+
+    void myPlace() {
+        go_here_ = true;
+        if (!panel_on_) panel(true);
+        if (here_) go(*here_, std::max(g_zoom, 15));
+        note("Asking where you are…");
+        XApplication::getBus()->Call("com.freebsdx.GPS", 0x02u, {}, [this](const XBusMessage& m) {
+            if (m.payload_[0]) { said_.clear(); later(); return; }       // (where, comes as a broadcast)
+            if (!ipGeoEnabled()) {
+                go_here_ = false;
+                note("This computer doesn't know where it is. A GPS receiver would tell it.");
+                return;
+            }
+            // Only after this very press, and only if it was switched on: it tells a
+            // service the computer's address on the internet.
+            std::thread([this] {
+                std::string body;
+                places::Point p;
+                const bool ok = httpGet(kIpApiUrl, body) && parseIpApi(body, p.lat, p.lon);
+                XApplication::post([this, ok, p] { if (ok) here(p); else { go_here_ = false; note("Where you are couldn't be found out."); } });
             }).detach();
         });
-    search_btn->setFixedSize(72.0f, 30.0f);
-    search_btn->setBackgroundColor(Color{0.18f, 0.48f, 0.88f, 1.0f});
+    }
+    void here(places::Point p) {
+        if (!std::isfinite(p.lat) || !std::isfinite(p.lon) || std::fabs(p.lat) > 90 || std::fabs(p.lon) > 180) return;
+        here_ = p;
+        // The map goes there when asked for, not whenever the receiver says something.
+        if (std::exchange(go_here_, false)) { said_.clear(); go(p, std::max(g_zoom, 15)); }
+        later();
+    }
 
-    // Zoom + button
-    auto zoom_in = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>("+", 18.0f),
-        [=]() {
-            if (*cur_zoom >= kZoomMax) return;
-            ++*cur_zoom;
-            zoom_label->setText("z" + std::to_string(*cur_zoom));
-            g_redraw();
-        });
-    zoom_in->setFixedSize(34.0f, 30.0f);
-    zoom_in->setAccessibilityLabel("Zoom in");   // (a screen reader can't say "+")
-    zoom_in->setBackgroundColor(Color{0.20f, 0.22f, 0.26f, 1.0f});
+    void measuring(bool on) {
+        measuring_ = on;
+        points_.clear();
+        measure_->setBackgroundColor(on ? kBlue : kKey);
+        if (on && !panel_on_) panel(true);
+        later();
+    }
 
-    // Zoom - button
-    auto zoom_out = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>("−", 18.0f),
-        [=]() {
-            if (*cur_zoom <= kZoomMin) return;
-            --*cur_zoom;
-            zoom_label->setText("z" + std::to_string(*cur_zoom));
-            g_redraw();
-        });
-    zoom_out->setFixedSize(34.0f, 30.0f);
-    zoom_out->setAccessibilityLabel("Zoom out");
-    zoom_out->setBackgroundColor(Color{0.20f, 0.22f, 0.26f, 1.0f});
+    // ── At the right ─────────────────────────────────────────────────────────
 
-    // Clear pins button
-    auto clear_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>("✕ Pins", 11.0f),
-        [=]() {
-            g_pois.clear();
-            status_lbl->setText("");
-            g_redraw();
-        });
-    clear_btn->setFixedSize(60.0f, 30.0f);
-    clear_btn->setBackgroundColor(Color{0.25f, 0.15f, 0.15f, 1.0f});
-
-    // GPS / My Location button. Asks com.freebsdx.GPS for a fix; the service
-    // replies and broadcasts a LocationUpdate (opcode 0x01) which the handler
-    // below turns into a blue pin. If a fix is already cached, recentre now.
-    auto gps_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>("📍", 16.0f),
-        [=]() {
-            if (*gps_fix) {
-                *cur_lat = *gps_lat;
-                *cur_lon = *gps_lon;
-                status_lbl->setText("My location");
-                g_redraw();
+    void panel(bool on) {
+        if (on == panel_on_) return;
+        panel_on_ = on;
+        under_->clearChildren();
+        under_->addChild(area_);
+        if (on) under_->addChild(side_scroll_);
+        resized(win_w_, g_map_h + static_cast<int>(kToolbarH));
+    }
+    std::shared_ptr<Widget> entry(const std::string& name, const std::string& detail, std::function<void()> f, bool on) {
+        Widgets in{label(fits(name, 14.0f, kPanelW - 46), 14.0f, kText, 600)};
+        if (!detail.empty()) in.push_back(label(fits(detail, 11.0f, kPanelW - 46), 11.0f, kDim));
+        auto words = std::make_shared<FlexColumn>(std::move(in));
+        words->setGap(2);
+        auto b = std::make_shared<ButtonWidget>(row({words, std::make_shared<Spacer>(1, 1, true)}), std::move(f));
+        b->setAccessibilityLabel(name);
+        b->setPadding(8);
+        b->setBackgroundColor(on ? kBlue : kCard);
+        b->setBorderRadius(8);
+        return b;
+    }
+    [[nodiscard]] std::optional<size_t> keptAt(places::Point p) const {
+        for (const auto& [i, k] : kept_) if (places::metres(k.at, p) < 1) return i;
+        return std::nullopt;
+    }
+    void fillSide() {
+        side_->clearChildren();
+        if (!said_.empty()) {
+            // (a line is as wide as the panel: so in parts)
+            std::string rest = said_, part;
+            auto put = [&] { if (!part.empty()) side_->addChild(label(part, 12.0f, {1.0f, 0.82f, 0.5f, 1.0f})); part.clear(); };
+            std::istringstream words(rest);
+            for (std::string w; words >> w;) {
+                const std::string t = part.empty() ? w : part + " " + w;
+                if (fits(t, 12.0f, kPanelW - 26) != t) { put(); part = fits(w, 12.0f, kPanelW - 26); } else part = t;
             }
-            if (!g_xbus) return;
-            status_lbl->setText("Locating…");
-            // RequestLocation (0x02); see core/xserver/include/xserver/gps_service.h.
-            g_xbus->Call("com.freebsdx.GPS", 0x02u, {}, [=](const XBusMessage& resp) {
-                // Reply payload: GpsFixReply { u8 has_fix; u8 source; double lat,lon; ... }
-                // A hardware/manual fix also arrives via the LocationUpdate
-                // broadcast, which drops the pin and recentres — nothing to do here.
-                if (resp.payload_[0]) return;
+            put();
+        }
+        if (measuring_) {
+            double total = 0;
+            for (size_t i = 1; i < points_.size(); ++i) total += places::metres(points_[i - 1], points_[i]);
+            side_->addChild(label("Measure", 13.0f, kDim, 600));
+            side_->addChild(label(places::distance(total), 30.0f, kText, 300));
+            side_->addChild(label(points_.size() < 2 ? "Click the map, point after point." : "In straight lines, not along roads.", 12.0f, kDim));
+            side_->addChild(row({button("Undo", [this] { if (!points_.empty()) points_.pop_back(); later(); }), button("Start Again", [this] { points_.clear(); later(); }), button("Done", [this] { XApplication::post([this] { measuring(false); }); }, kBlue)}));
+            for (size_t i = 1; i < points_.size(); ++i)
+                side_->addChild(label(std::to_string(i) + ".  " + places::distance(places::metres(points_[i - 1], points_[i])), 12.0f, kDim));
+            return;
+        }
+        if (chosen_) {
+            const auto c = *chosen_;
+            const auto kept = keptAt(c.at);
+            side_->addChild(label(fits(kept ? kept_.at(*kept).name : c.name.empty() ? "This place" : c.name, 17.0f, kPanelW - 26), 17.0f, kText, 600));
+            if (!c.detail.empty()) side_->addChild(label(fits(c.detail, 12.0f, kPanelW - 26), 12.0f, kDim));
+            side_->addChild(label(places::shown(c.at) + (here_ ? "  ·  " + places::distance(places::metres(*here_, c.at)) + " from you" : ""), 12.0f, kDim));
+            auto copy = button("Copy", [c] { Clipboard::setString(*XApplication::getBus(), places::shown(c.at)); });
+            copy->setAccessibilityLabel("Copy where it is");
+            name_ = field("Name", 0);
+            name_->setFlexGrow(1.0f);
+            name_->setText(kept ? kept_.at(*kept).name : c.name);
+            name_->setOnSubmit([this](const std::string&) { XApplication::post([this] { keep(); }); });
+            side_->addChild(row({name_, button(kept ? "Rename" : "Save", [this] { XApplication::post([this] { keep(); }); }, kBlue)}));
+            auto under = row({copy});
+            if (kept) under->addChild(button("Remove", [this, i = *kept] { XApplication::post([this, i] { kept_.erase(i); AppSettings::save("place" + std::to_string(i), ""); later(); }); }));
+            side_->addChild(under);
+            side_->addChild(std::make_shared<Spacer>(1, 8));
+        }
+        if (!found_.empty()) {
+            auto clear = button("Clear", [this] { found_.clear(); chosen_.reset(); later(); });
+            clear->setAccessibilityLabel("Clear the search");
+            side_->addChild(row({label(fits("Found for “" + looked_for_ + "”", 13.0f, kPanelW - 90), 13.0f, kDim, 600), std::make_shared<Spacer>(1, 1, true), clear}));
+            for (const auto& f : found_) side_->addChild(entry(f.name, f.detail, [this, f] { XApplication::post([this, f] { pick(f); }); }, chosen_ && places::metres(chosen_->at, f.at) < 1));
+            side_->addChild(std::make_shared<Spacer>(1, 8));
+        }
+        side_->addChild(label("Saved places", 13.0f, kDim, 600));
+        if (kept_.empty()) side_->addChild(label("Click the map or search, then Save.", 12.0f, kDim));
+        std::vector<places::Kept> sorted;
+        for (const auto& [i, k] : kept_) sorted.push_back(k);
+        std::stable_sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
+        for (const auto& k : sorted)
+            side_->addChild(entry(k.name, here_ ? places::distance(places::metres(*here_, k.at)) + " from you" : "", [this, k] {
+                XApplication::post([this, k] { chosen_ = places::Found{k.name, "", k.at, k.at, k.at}; go(k.at, std::max(g_zoom, 14)); later(); });
+            }, false));
+        XApplication::requestFrame();
+    }
+    void keep() {
+        if (!chosen_ || !name_) return;
+        std::string name = name_->text();
+        name.erase(0, std::min(name.size(), name.find_first_not_of(' ')));
+        if (name.empty()) { note("Give it a name first."); return; }
+        size_t i = 0;
+        if (const auto k = keptAt(chosen_->at)) i = *k;
+        else while (kept_.contains(i)) ++i;
+        if (i >= kMostKept) { note("There's no room for more places. Remove one first."); return; }
+        const std::string line = places::line({name, chosen_->at});
+        AppSettings::save("place" + std::to_string(i), line);
+        kept_[i] = *places::fromLine(line);
+        chosen_->at = kept_[i].at;
+        note("");
+    }
 
-                // No GPS/manual fix. Fall back to IP geolocation if opted in — the
-                // explicit tap is the consent; still gated so it never fires silently.
-                if (!ipGeoEnabled()) {
-                    status_lbl->setText("No GPS fix (set gps.lat/gps.lon, attach a "
-                                        "receiver, or enable FREEBSDX_MAPS_IP_GEO)");
-                    return;
-                }
-                status_lbl->setText("Locating via IP…");
-                std::thread([=]() {
-                    std::string body;
-                    double lat, lon; std::string city;
-                    if (httpGet(kIpApiUrl, body) && parseIpApi(body, lat, lon, city)) {
-                        XApplication::post([=] {
-                            *gps_lat = lat; *gps_lon = lon; *gps_fix = true;
-                            bool pinned = false;
-                            for (auto& p : g_pois)
-                                if (p.name == "GPS") { p.lat = lat; p.lon = lon; pinned = true; break; }
-                            if (!pinned) g_pois.push_back({lat, lon, "GPS", 60, 200, 80});
-                            *cur_lat = lat; *cur_lon = lon;   // recentre
-                            status_lbl->setText(city.empty() ? std::string("My location (IP)")
-                                                             : ("My location: " + city));
-                            g_redraw();
-                        });
-                    } else {
-                        XApplication::post([=] { status_lbl->setText("IP location unavailable"); });
-                    }
-                }).detach();
-            });
-        });
-    gps_btn->setFixedSize(36.0f, 30.0f);
-    gps_btn->setAccessibilityLabel("My location");
-    gps_btn->setBackgroundColor(Color{0.16f, 0.18f, 0.20f, 0.75f});
+    int win_w_ = 800;
+    bool panel_on_ = true, measuring_ = false, go_here_ = false, side_soon_ = false;
+    float turned_ = 0, pinched_ = 1;
+    std::chrono::steady_clock::time_point turned_at_{};
+    uint64_t flight_ = 0, asked_ = 0;
+    std::map<size_t, places::Kept> kept_;
+    std::vector<places::Found> found_;
+    std::optional<places::Found> chosen_;
+    std::optional<places::Point> here_;
+    std::vector<places::Point> points_;
+    std::string said_, looked_for_;
+    std::shared_ptr<FlexColumn> map_, side_;
+    std::shared_ptr<FlexRow> under_;
+    std::shared_ptr<Widget> area_;
+    std::shared_ptr<ScrollViewWidget> side_scroll_;
+    std::shared_ptr<TextInputWidget> find_, name_;
+    std::shared_ptr<TextWidget> zoom_text_, scale_;
+    std::shared_ptr<ButtonWidget> measure_;
+};
 
-    auto toolbar = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
-        search_input,
-        std::make_shared<Spacer>(6, 0),
-        search_btn,
-        std::make_shared<Spacer>(10, 0),
-        zoom_out,
-        std::make_shared<Spacer>(4, 0),
-        zoom_label,
-        std::make_shared<Spacer>(4, 0),
-        zoom_in,
-        std::make_shared<Spacer>(10, 0),
-        gps_btn,
-        std::make_shared<Spacer>(10, 0),
-        clear_btn,
-        std::make_shared<Spacer>(10, 0),
-        status_lbl,
+}  // namespace
+
+int main(int argc, char** argv) {
+    const std::string query = argc >= 2 ? argv[1] : "";      // "lat, lon" or a place's name
+    static Maps app;
+    const auto root = app.build();
+    XApplication::setOnResize([](int w, int h) { app.resized(w, h); });
+    const int rc = XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [&query](XBusClient& bus) {
+        XApplication::setOnShortcut([](const InputMessage& e) { return app.key(e); });
+        app.start(bus, query);
     });
-    toolbar->setFixedSize(0.0f, kToolbarH);
-    toolbar->setPadding(9.0f);
-    toolbar->setGap(0.0f);
-    toolbar->setCrossAxisAlignment(CrossAxisAlignment::Center);
-    toolbar->setBackgroundColor(Color{0.11f, 0.12f, 0.14f, 1.0f});
-
-    // ── Root ─────────────────────────────────────────────────────────────────
-    auto root = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{
-        toolbar,
-        gesture,
-    });
-    root->setGap(0.0f);
-    // Stretch: the map area has no width of its own (its image arrives later),
-    // so with the default Start alignment it laid out 0 px wide — a black map.
-    root->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-    root->setBackgroundColor(Color{0.0f, 0.0f, 0.0f, 1.0f});
-
-    // ── Pre-load from argv[1]: treat as "lat,lon" or "place name" ─────────────
-    std::string preload_query;
-    if (argc >= 2) preload_query = argv[1];
-
-    XApplication::setOnResize([](int w, int h) {
-        if (h <= static_cast<int>(kToolbarH)) return;
-        g_map_w = w;
-        g_map_h = h - static_cast<int>(kToolbarH);
-        g_redraw();
-    });
-
-    const int rc = XApplication::Run(root, "/tmp/freebsdx.sock", /*sandboxed=*/false,
-                             /*is_shell=*/false,
-        [=](XBusClient& xbus) {
-            XApplication::setTitle("Maps");
-            g_xbus = &xbus;   // let pre-Run button handlers (GPS) reach the bus
-
-            // Size the canvas to the map area: the window below the toolbar
-            // (it was a fixed 1100x640 that left a strip of the window empty).
-            int win_w = 0, win_h = 0;
-            XApplication::windowSize(win_w, win_h);
-            if (win_w > 0 && win_h > static_cast<int>(kToolbarH)) {
-                g_map_w = win_w;
-                g_map_h = win_h - static_cast<int>(kToolbarH);
-            }
-
-            // Initial render (uses disk cache + schedules missing tile fetches)
-            g_redraw();
-
-            // com.freebsdx.GPS::LocationUpdate — payload is two little-endian
-            // doubles (lat, lon). Drop/refresh a blue "GPS" pin and recentre the
-            // map on the fix (this is what a "My Location" tap should do).
-            xbus.OnBroadcast([=](const XBusMessage& msg) {
-                if (std::strcmp(msg.service_name_, "com.freebsdx.GPS") != 0) return;
-                if (msg.opcode_ != 0x01) return;   // LocationUpdate
-                double lat, lon;
-                std::memcpy(&lat, msg.payload_,     sizeof(lat));
-                std::memcpy(&lon, msg.payload_ + 8, sizeof(lon));
-                *gps_lat = lat;
-                *gps_lon = lon;
-                *gps_fix = true;
-                // Add or move the blue GPS pin
-                bool already_pinned = false;
-                for (auto& p : g_pois) {
-                    if (p.name == "GPS") { p.lat = lat; p.lon = lon;
-                                          already_pinned = true; break; }
-                }
-                if (!already_pinned)
-                    g_pois.push_back({lat, lon, "GPS", 60, 200, 80});
-                *cur_lat = lat;   // recentre on the fix
-                *cur_lon = lon;
-                try { status_lbl->setText("My location"); } catch (...) {}
-                try { g_redraw(); } catch (...) {}
-            });
-
-            // If launched with a query (e.g. "Maps.xapp 'Eiffel Tower'"), geocode it
-            if (!preload_query.empty()) {
-                // Simulate a search
-                search_input->setText(preload_query);
-                // Trigger the search button callback
-                std::thread([=]() {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-                    char url[512];
-                    std::snprintf(url, sizeof(url), kNominatimUrlFmt,
-                                  urlEncode(preload_query).c_str());
-                    std::string body;
-                    if (!httpGet(url, body)) return;
-                    double rlat, rlon;
-                    std::string rname;
-                    if (!parseNominatim(body, rlat, rlon, rname)) return;
-                    XApplication::post([=] {
-                        *cur_lat = rlat;
-                        *cur_lon = rlon;
-                        g_pois.push_back({rlat, rlon, rname, 80, 160, 220});
-                        status_lbl->setText(rname);
-                        zoom_label->setText("z" + std::to_string(*cur_zoom));
-                        g_redraw();
-                    });
-                }).detach();
-            }
-        });
-
-    // Leave without exit-time teardown: detached tile / search threads may be
-    // waiting on a fetch, and running their atexit cleanup
-    // under them crashed the app as its window closed. Nothing here needs it.
+    // Leave without exit-time teardown: detached tile / search threads may be waiting on a
+    // fetch, and running their atexit cleanup under them crashed the app as its window
+    // closed. Nothing here needs it.
     std::_Exit(rc);
 }
