@@ -48,11 +48,11 @@ static constexpr double kDefaultLon    = 2.3522;
 static constexpr int    kDefaultZoom   = 12;
 
 static const char* kTileUrlFmt     = "https://tile.openstreetmap.org/%d/%d/%d.png";
-// IP-based geolocation fallback (free, no key, HTTP-only on the free tier). Only
-// used when the GPS service has no fix AND the user has opted in — see
-// ipGeoEnabled(). Sending the client IP to a third party is the inherent cost of
-// IP geolocation, so it is off by default.
-static const char* kIpApiUrl = "http://ip-api.com/json";
+// Where the computer is when there's no GPS receiver: ip-api.com's guess from its address on
+// the internet (free, no key, HTTP only on the free tier). Asked only when "My Location"
+// is pressed, and it tells ip-api.com that address: FREEBSDX_MAPS_IP_GEO=0 turns it off.
+// It's the internet provider's area, often not the town (a Yongin line answers "Seoul").
+static const char* kIpApiUrl = "http://ip-api.com/json?fields=status,lat,lon,city";
 
 // ── Tile key ──────────────────────────────────────────────────────────────────
 
@@ -500,11 +500,19 @@ static std::vector<uint8_t> renderMap(double lat, double lon, int zoom) {
 
 // ── Asking where things are ──────────────────────────────────────────────────
 
-// IP geolocation is opt-in: enabled when $FREEBSDX_MAPS_IP_GEO is set to a
-// non-empty value other than "0"/"false". Default off (no surprise external call).
+// IP geolocation on "My Location": on unless $FREEBSDX_MAPS_IP_GEO is "0" or "false".
 static bool ipGeoEnabled() {
     const char* e = std::getenv("FREEBSDX_MAPS_IP_GEO");
-    return e && e[0] && std::strcmp(e, "0") != 0 && std::strcmp(e, "false") != 0;
+    return !e || (std::strcmp(e, "0") != 0 && std::strcmp(e, "false") != 0);
+}
+
+// The city ip-api.com named (empty if none).
+static std::string ipApiCity(const std::string& json) {
+    const std::string k = "\"city\":\"";
+    const size_t at = json.find(k);
+    if (at == std::string::npos) return {};
+    const size_t end = json.find('"', at + k.size());
+    return end == std::string::npos || end - at - k.size() > 80 ? std::string{} : json.substr(at + k.size(), end - at - k.size());
 }
 
 // Parse ip-api.com/json: {"status":"success",...,"lat":48.85,"lon":2.35,"city":"…"}.
@@ -904,13 +912,24 @@ private:
                 note("This computer doesn't know where it is. A GPS receiver would tell it.");
                 return;
             }
-            // Only after this very press, and only if it was switched on: it tells a
-            // service the computer's address on the internet.
+            // Only after this very press: it tells ip-api.com the computer's address on
+            // the internet, and gets back roughly where that is.
+            note("Asking ip-api.com where this internet connection is…");
             std::thread([this] {
                 std::string body;
                 places::Point p;
                 const bool ok = httpGet(kIpApiUrl, body) && parseIpApi(body, p.lat, p.lon);
-                XApplication::post([this, ok, p] { if (ok) here(p); else { go_here_ = false; note("Where you are couldn't be found out."); } });
+                const std::string city = ok ? ipApiCity(body) : std::string{};
+                XApplication::post([this, ok, p, city] {
+                    if (!ok) {
+                        go_here_ = false;
+                        note("Where you are couldn't be found out.");
+                        return;
+                    }
+                    here(p);
+                    note("Roughly here" + (city.empty() ? std::string{} : ", near " + city) +
+                         ": by this internet connection's address (ip-api.com), which can be a town or two off.");
+                });
             }).detach();
         });
     }
