@@ -6,6 +6,7 @@
 
 #include "places.h"
 #include "xkit/app_settings.h"
+#include "xkit/translator.h"
 #include "xkit/clipboard.h"
 #include "xkit/widget.h"
 #include "xkit/application.h"
@@ -576,7 +577,7 @@ public:
         gesture->setFlexGrow(1.0f);
         scale_ = label("", 11.0f, {0.1f, 0.1f, 0.12f, 1.0f}, 600);
         auto scale = std::make_shared<FlexRow>(Widgets{scale_});
-        auto credit = std::make_shared<FlexRow>(Widgets{label("© OpenStreetMap contributors", 11.0f, {0.1f, 0.1f, 0.12f, 1.0f})});   // (its licence asks for this)
+        auto credit = std::make_shared<FlexRow>(Widgets{label(fbx::xkit::tr("© OpenStreetMap contributors"), 11.0f, {0.1f, 0.1f, 0.12f, 1.0f})});   // (its licence asks for this)
         for (const auto& b : {scale, credit}) {
             b->setPadding(4);
             b->setBackgroundColor({1.0f, 1.0f, 1.0f, 0.75f});
@@ -587,16 +588,16 @@ public:
         auto area = std::make_shared<StackWidget>(Widgets{gesture, scale, credit});
         area->setFlexGrow(1.0f);
 
-        find_ = field("Search for a place, or 37.5665, 126.978", 0);
+        find_ = field(fbx::xkit::tr("Search for a place, or 37.5665, 126.978"), 0);
         find_->setFlexGrow(1.0f);
         find_->setOnSubmit([this](const std::string& q) { XApplication::post([this, q] { search(q); }); });
         zoom_text_ = label(std::to_string(g_zoom), 13.0f, kDim);
         auto in = button("+", [this] { zoomAt(g_zoom + 1, g_map_w / 2.0, g_map_h / 2.0); }), out = button("−", [this] { zoomAt(g_zoom - 1, g_map_w / 2.0, g_map_h / 2.0); });
-        in->setAccessibilityLabel("Zoom in");                // (a screen reader can't say "+")
-        out->setAccessibilityLabel("Zoom out");
-        measure_ = button("Measure", [this] { XApplication::post([this] { measuring(!measuring_); }); });
-        auto places = button("Places", [this] { XApplication::post([this] { panel(!panel_on_); AppSettings::save("panel", panel_on_ ? "on" : "off"); }); });
-        auto top = std::make_shared<FlexRow>(Widgets{find_, button("Search", [this] { search(find_->text()); }, kBlue), out, zoom_text_, in, button("My Location", [this] { myPlace(); }), measure_, places});
+        in->setAccessibilityLabel(fbx::xkit::tr("Zoom in"));                // (a screen reader can't say "+")
+        out->setAccessibilityLabel(fbx::xkit::tr("Zoom out"));
+        measure_ = button(fbx::xkit::tr("Measure"), [this] { XApplication::post([this] { measuring(!measuring_); }); });
+        auto places = button(fbx::xkit::tr("Places"), [this] { XApplication::post([this] { panel(!panel_on_); AppSettings::save("panel", panel_on_ ? "on" : "off"); }); });
+        auto top = std::make_shared<FlexRow>(Widgets{find_, button(fbx::xkit::tr("Search"), [this] { search(find_->text()); }, kBlue), out, zoom_text_, in, button(fbx::xkit::tr("My Location"), [this] { myPlace(); }), measure_, places});
         top->setFixedSize(0, kToolbarH);
         top->setPadding(6);
         top->setGap(6);
@@ -622,7 +623,7 @@ public:
     }
 
     void start(XBusClient& bus, const std::string& query) {
-        XApplication::setTitle("Maps");
+        XApplication::setTitle(fbx::xkit::tr("Maps"));
         int w = 0, h = 0;
         XApplication::windowSize(w, h);
         resized(w > 0 ? w : 800, h > 0 ? h : 600);
@@ -864,7 +865,7 @@ private:
 
     // ── Searching ────────────────────────────────────────────────────────────
 
-    void note(const std::string& s) { said_ = s; later(); }
+    void note(const std::string& s) { said_ = fbx::xkit::tr(s); later(); }
     void search(const std::string& words) {
         const size_t a = words.find_first_not_of(' ');
         if (a == std::string::npos) return;
@@ -877,7 +878,7 @@ private:
             go(*p, std::max(g_zoom, 14));
             return;
         }
-        note("Searching…");
+        note(fbx::xkit::tr("Searching…"));
         const uint64_t mine = ++asked_;
         std::thread([this, q, mine] {
             std::string body;
@@ -888,7 +889,7 @@ private:
                 found_ = r.value_or(std::vector<places::Found>{});
                 looked_for_ = q;
                 chosen_.reset();
-                note(!r ? "The search can't be reached. Is the computer online?" : found_.empty() ? "Nothing found for “" + q + "”." : "");
+                note(!r ? fbx::xkit::tr("The search can't be reached. Is the computer online?") : found_.empty() ? fbx::xkit::trf("Nothing found for “{0}”.", {q}) : "");
                 if (!found_.empty()) pick(found_[0]);
             });
         }).detach();
@@ -904,17 +905,17 @@ private:
         go_here_ = true;
         if (!panel_on_) panel(true);
         if (here_) go(*here_, std::max(g_zoom, 15));
-        note("Asking where you are…");
+        note(fbx::xkit::tr("Asking where you are…"));
         XApplication::getBus()->Call("com.freebsdx.GPS", 0x02u, {}, [this](const XBusMessage& m) {
             if (m.payload_[0]) { said_.clear(); later(); return; }       // (where, comes as a broadcast)
             if (!ipGeoEnabled()) {
                 go_here_ = false;
-                note("This computer doesn't know where it is. A GPS receiver would tell it.");
+                note(fbx::xkit::tr("This computer doesn't know where it is. A GPS receiver would tell it."));
                 return;
             }
             // Only after this very press: it tells ip-api.com the computer's address on
             // the internet, and gets back roughly where that is.
-            note("Asking ip-api.com where this internet connection is…");
+            note(fbx::xkit::tr("Asking ip-api.com where this internet connection is…"));
             std::thread([this] {
                 std::string body;
                 places::Point p;
@@ -923,12 +924,12 @@ private:
                 XApplication::post([this, ok, p, city] {
                     if (!ok) {
                         go_here_ = false;
-                        note("Where you are couldn't be found out.");
+                        note(fbx::xkit::tr("Where you are couldn't be found out."));
                         return;
                     }
                     here(p);
-                    note("Roughly here" + (city.empty() ? std::string{} : ", near " + city) +
-                         ": by this internet connection's address (ip-api.com), which can be a town or two off.");
+                    note(city.empty() ? fbx::xkit::tr("Roughly here: by this internet connection's address (ip-api.com), which can be a town or two off.")
+                                      : fbx::xkit::trf("Roughly here, near {0}: by this internet connection's address (ip-api.com), which can be a town or two off.", {city}));
                 });
             }).detach();
         });
@@ -991,10 +992,10 @@ private:
         if (measuring_) {
             double total = 0;
             for (size_t i = 1; i < points_.size(); ++i) total += places::metres(points_[i - 1], points_[i]);
-            side_->addChild(label("Measure", 13.0f, kDim, 600));
+            side_->addChild(label(fbx::xkit::tr("Measure"), 13.0f, kDim, 600));
             side_->addChild(label(places::distance(total), 30.0f, kText, 300));
-            side_->addChild(label(points_.size() < 2 ? "Click the map, point after point." : "In straight lines, not along roads.", 12.0f, kDim));
-            side_->addChild(row({button("Undo", [this] { if (!points_.empty()) points_.pop_back(); later(); }), button("Start Again", [this] { points_.clear(); later(); }), button("Done", [this] { XApplication::post([this] { measuring(false); }); }, kBlue)}));
+            side_->addChild(label(fbx::xkit::tr(points_.size() < 2 ? "Click the map, point after point." : "In straight lines, not along roads."), 12.0f, kDim));
+            side_->addChild(row({button(fbx::xkit::tr("Undo"), [this] { if (!points_.empty()) points_.pop_back(); later(); }), button(fbx::xkit::tr("Start Again"), [this] { points_.clear(); later(); }), button(fbx::xkit::tr("Done"), [this] { XApplication::post([this] { measuring(false); }); }, kBlue)}));
             for (size_t i = 1; i < points_.size(); ++i)
                 side_->addChild(label(std::to_string(i) + ".  " + places::distance(places::metres(points_[i - 1], points_[i])), 12.0f, kDim));
             return;
@@ -1002,35 +1003,35 @@ private:
         if (chosen_) {
             const auto c = *chosen_;
             const auto kept = keptAt(c.at);
-            side_->addChild(label(fits(kept ? kept_.at(*kept).name : c.name.empty() ? "This place" : c.name, 17.0f, kPanelW - 26), 17.0f, kText, 600));
+            side_->addChild(label(fits(kept ? kept_.at(*kept).name : c.name.empty() ? fbx::xkit::tr("This place") : c.name, 17.0f, kPanelW - 26), 17.0f, kText, 600));
             if (!c.detail.empty()) side_->addChild(label(fits(c.detail, 12.0f, kPanelW - 26), 12.0f, kDim));
-            side_->addChild(label(places::shown(c.at) + (here_ ? "  ·  " + places::distance(places::metres(*here_, c.at)) + " from you" : ""), 12.0f, kDim));
-            auto copy = button("Copy", [c] { Clipboard::setString(*XApplication::getBus(), places::shown(c.at)); });
-            copy->setAccessibilityLabel("Copy where it is");
-            name_ = field("Name", 0);
+            side_->addChild(label(places::shown(c.at) + (here_ ? "  ·  " + fbx::xkit::trf("{0} from you", {places::distance(places::metres(*here_, c.at))}) : ""), 12.0f, kDim));
+            auto copy = button(fbx::xkit::tr("Copy"), [c] { Clipboard::setString(*XApplication::getBus(), places::shown(c.at)); });
+            copy->setAccessibilityLabel(fbx::xkit::tr("Copy where it is"));
+            name_ = field(fbx::xkit::tr("Name"), 0);
             name_->setFlexGrow(1.0f);
             name_->setText(kept ? kept_.at(*kept).name : c.name);
             name_->setOnSubmit([this](const std::string&) { XApplication::post([this] { keep(); }); });
-            side_->addChild(row({name_, button(kept ? "Rename" : "Save", [this] { XApplication::post([this] { keep(); }); }, kBlue)}));
+            side_->addChild(row({name_, button(fbx::xkit::tr(kept ? "Rename" : "Save"), [this] { XApplication::post([this] { keep(); }); }, kBlue)}));
             auto under = row({copy});
-            if (kept) under->addChild(button("Remove", [this, i = *kept] { XApplication::post([this, i] { kept_.erase(i); AppSettings::save("place" + std::to_string(i), ""); later(); }); }));
+            if (kept) under->addChild(button(fbx::xkit::tr("Remove"), [this, i = *kept] { XApplication::post([this, i] { kept_.erase(i); AppSettings::save("place" + std::to_string(i), ""); later(); }); }));
             side_->addChild(under);
             side_->addChild(std::make_shared<Spacer>(1, 8));
         }
         if (!found_.empty()) {
-            auto clear = button("Clear", [this] { found_.clear(); chosen_.reset(); later(); });
-            clear->setAccessibilityLabel("Clear the search");
-            side_->addChild(row({label(fits("Found for “" + looked_for_ + "”", 13.0f, kPanelW - 90), 13.0f, kDim, 600), std::make_shared<Spacer>(1, 1, true), clear}));
+            auto clear = button(fbx::xkit::tr("Clear"), [this] { found_.clear(); chosen_.reset(); later(); });
+            clear->setAccessibilityLabel(fbx::xkit::tr("Clear the search"));
+            side_->addChild(row({label(fits(fbx::xkit::trf("Found for “{0}”", {looked_for_}), 13.0f, kPanelW - 90), 13.0f, kDim, 600), std::make_shared<Spacer>(1, 1, true), clear}));
             for (const auto& f : found_) side_->addChild(entry(f.name, f.detail, [this, f] { XApplication::post([this, f] { pick(f); }); }, chosen_ && places::metres(chosen_->at, f.at) < 1));
             side_->addChild(std::make_shared<Spacer>(1, 8));
         }
-        side_->addChild(label("Saved places", 13.0f, kDim, 600));
-        if (kept_.empty()) side_->addChild(label("Click the map or search, then Save.", 12.0f, kDim));
+        side_->addChild(label(fbx::xkit::tr("Saved places"), 13.0f, kDim, 600));
+        if (kept_.empty()) side_->addChild(label(fbx::xkit::tr("Click the map or search, then Save."), 12.0f, kDim));
         std::vector<places::Kept> sorted;
         for (const auto& [i, k] : kept_) sorted.push_back(k);
         std::stable_sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
         for (const auto& k : sorted)
-            side_->addChild(entry(k.name, here_ ? places::distance(places::metres(*here_, k.at)) + " from you" : "", [this, k] {
+            side_->addChild(entry(k.name, here_ ? fbx::xkit::trf("{0} from you", {places::distance(places::metres(*here_, k.at))}) : "", [this, k] {
                 XApplication::post([this, k] { chosen_ = places::Found{k.name, "", k.at, k.at, k.at}; go(k.at, std::max(g_zoom, 14)); later(); });
             }, false));
         XApplication::requestFrame();
@@ -1039,11 +1040,11 @@ private:
         if (!chosen_ || !name_) return;
         std::string name = name_->text();
         name.erase(0, std::min(name.size(), name.find_first_not_of(' ')));
-        if (name.empty()) { note("Give it a name first."); return; }
+        if (name.empty()) { note(fbx::xkit::tr("Give it a name first.")); return; }
         size_t i = 0;
         if (const auto k = keptAt(chosen_->at)) i = *k;
         else while (kept_.contains(i)) ++i;
-        if (i >= kMostKept) { note("There's no room for more places. Remove one first."); return; }
+        if (i >= kMostKept) { note(fbx::xkit::tr("There's no room for more places. Remove one first.")); return; }
         const std::string line = places::line({name, chosen_->at});
         AppSettings::save("place" + std::to_string(i), line);
         kept_[i] = *places::fromLine(line);
