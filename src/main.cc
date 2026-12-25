@@ -560,8 +560,10 @@ static std::string language() {
 namespace {
 
 using Widgets = std::vector<std::shared_ptr<Widget>>;
-constexpr Color kText{0.94f, 0.95f, 0.98f, 1.0f}, kDim{0.62f, 0.66f, 0.76f, 1.0f}, kCard{0.14f, 0.16f, 0.23f, 1.0f}, kField{0.16f, 0.19f, 0.26f, 1.0f},
-                kKey{0.2f, 0.22f, 0.3f, 1.0f}, kBlue{0.2f, 0.36f, 0.66f, 1.0f};
+constexpr ThemeRole kText = ThemeRole::Text, kDim = ThemeRole::TextSecondary, kCard = ThemeRole::Surface, kField = ThemeRole::Background,
+                    kKey = ThemeRole::SurfaceRaised, kBlue = ThemeRole::AccentFill;
+// The map itself, and the scale and credit on it, keep their own colours: imagery, in either theme.
+constexpr Color kOnMap{0.1f, 0.1f, 0.12f, 1.0f};
 constexpr int    kPanelW = 290;
 constexpr size_t kMostKept = 40, kMostPoints = 200;
 
@@ -575,9 +577,9 @@ public:
         auto gesture = std::make_shared<GestureDetectorWidget>(map_, [this](float x, float y) { tapped(x, y); }, [this](float dx, float dy) { pan(dx, dy); },
                                                                [this](float s, float dx, float dy) { pinch(s, dx, dy); }, [this](float a, float x, float y) { wheel(a, x, y); });
         gesture->setFlexGrow(1.0f);
-        scale_ = label("", 11.0f, {0.1f, 0.1f, 0.12f, 1.0f}, 600);
+        scale_ = label("", textSize(TextRole::Caption), kOnMap, 600);
         auto scale = std::make_shared<FlexRow>(Widgets{scale_});
-        auto credit = std::make_shared<FlexRow>(Widgets{label(fbx::xkit::tr("© OpenStreetMap contributors"), 11.0f, {0.1f, 0.1f, 0.12f, 1.0f})});   // (its licence asks for this)
+        auto credit = std::make_shared<FlexRow>(Widgets{label(fbx::xkit::tr("© OpenStreetMap contributors"), textSize(TextRole::Caption), kOnMap)});   // (its licence asks for this)
         for (const auto& b : {scale, credit}) {
             b->setPadding(4);
             b->setBackgroundColor({1.0f, 1.0f, 1.0f, 0.75f});
@@ -591,7 +593,7 @@ public:
         find_ = field(fbx::xkit::tr("Search for a place, or 37.5665, 126.978"), 0);
         find_->setFlexGrow(1.0f);
         find_->setOnSubmit([this](const std::string& q) { XApplication::post([this, q] { search(q); }); });
-        zoom_text_ = label(std::to_string(g_zoom), 13.0f, kDim);
+        zoom_text_ = label(std::to_string(g_zoom), textSize(TextRole::Body), kDim);
         auto in = button("+", [this] { zoomAt(g_zoom + 1, g_map_w / 2.0, g_map_h / 2.0); }), out = button("−", [this] { zoomAt(g_zoom - 1, g_map_w / 2.0, g_map_h / 2.0); });
         in->setAccessibilityLabel(fbx::xkit::tr("Zoom in"));                // (a screen reader can't say "+")
         out->setAccessibilityLabel(fbx::xkit::tr("Zoom out"));
@@ -602,7 +604,7 @@ public:
         top->setPadding(6);
         top->setGap(6);
         top->setCrossAxisAlignment(CrossAxisAlignment::Center);
-        top->setBackgroundColor({0.1f, 0.12f, 0.18f, 1.0f});
+        top->setBackgroundColor(ThemeRole::Surface);
 
         side_ = std::make_shared<FlexColumn>();
         side_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
@@ -616,7 +618,7 @@ public:
         area_ = area;
         auto root = std::make_shared<FlexColumn>(Widgets{top, under_});
         root->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-        root->setBackgroundColor({0.08f, 0.1f, 0.14f, 1.0f});
+        root->setBackgroundColor(ThemeRole::Background);
         g_redraw = [this] { redraw(); };
         fillSide();
         return root;
@@ -671,29 +673,30 @@ public:
     }
 
 private:
-    static std::shared_ptr<TextWidget> label(const std::string& s, float size, Color c, uint32_t weight = 400) {
+    template <class C>   // a ThemeRole, or kOnMap
+    static std::shared_ptr<TextWidget> label(const std::string& s, float size, C c, uint32_t weight = 400) {
         auto t = std::make_shared<TextWidget>(s, size);
         t->setColor(c);
         t->setFontWeight(weight);
         return t;
     }
-    static std::shared_ptr<ButtonWidget> button(const std::string& s, std::function<void()> f, Color back = kKey) {
-        auto b = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(s, 13.0f), std::move(f));
+    static std::shared_ptr<ButtonWidget> button(const std::string& s, std::function<void()> f, ThemeRole back = kKey) {
+        auto b = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(s, textSize(TextRole::Body)), std::move(f));
         b->setPadding(8);
         b->setBackgroundColor(back);
-        b->setBorderRadius(8);
+        b->setBorderRadius(radius::control);
         return b;
     }
     static std::shared_ptr<TextInputWidget> field(const std::string& hint, float w) {
         auto f = std::make_shared<TextInputWidget>("");
         f->setPlaceholder(hint);
         f->setAccessibilityLabel(hint);
-        f->setFontSize(13.0f);
+        f->setFontSize(textSize(TextRole::Body));
         f->setFixedSize(w, 34.0f);
         f->setPadding(8);
         f->setCrossAxisAlignment(CrossAxisAlignment::Center);
         f->setBackgroundColor(kField);
-        f->setBorderRadius(8);
+        f->setBorderRadius(radius::control);
         return f;
     }
     static std::shared_ptr<FlexRow> row(Widgets in) {
@@ -961,15 +964,15 @@ private:
         resized(win_w_, g_map_h + static_cast<int>(kToolbarH));
     }
     std::shared_ptr<Widget> entry(const std::string& name, const std::string& detail, std::function<void()> f, bool on) {
-        Widgets in{label(fits(name, 14.0f, kPanelW - 46), 14.0f, kText, 600)};
-        if (!detail.empty()) in.push_back(label(fits(detail, 11.0f, kPanelW - 46), 11.0f, kDim));
+        Widgets in{label(fits(name, textSize(TextRole::Subtitle), kPanelW - 46), textSize(TextRole::Subtitle), kText, 600)};
+        if (!detail.empty()) in.push_back(label(fits(detail, textSize(TextRole::Caption), kPanelW - 46), textSize(TextRole::Caption), kDim));
         auto words = std::make_shared<FlexColumn>(std::move(in));
         words->setGap(2);
         auto b = std::make_shared<ButtonWidget>(row({words, std::make_shared<Spacer>(1, 1, true)}), std::move(f));
         b->setAccessibilityLabel(name);
         b->setPadding(8);
-        b->setBackgroundColor(on ? kBlue : kCard);
-        b->setBorderRadius(8);
+        b->setBackgroundColor(on ? ThemeRole::AccentSubtle : kCard);
+        b->setBorderRadius(radius::control);
         return b;
     }
     [[nodiscard]] std::optional<size_t> keptAt(places::Point p) const {
@@ -981,31 +984,31 @@ private:
         if (!said_.empty()) {
             // (a line is as wide as the panel: so in parts)
             std::string rest = said_, part;
-            auto put = [&] { if (!part.empty()) side_->addChild(label(part, 12.0f, {1.0f, 0.82f, 0.5f, 1.0f})); part.clear(); };
+            auto put = [&] { if (!part.empty()) side_->addChild(label(part, textSize(TextRole::Body), ThemeRole::Warning)); part.clear(); };
             std::istringstream words(rest);
             for (std::string w; words >> w;) {
                 const std::string t = part.empty() ? w : part + " " + w;
-                if (fits(t, 12.0f, kPanelW - 26) != t) { put(); part = fits(w, 12.0f, kPanelW - 26); } else part = t;
+                if (fits(t, textSize(TextRole::Body), kPanelW - 26) != t) { put(); part = fits(w, textSize(TextRole::Body), kPanelW - 26); } else part = t;
             }
             put();
         }
         if (measuring_) {
             double total = 0;
             for (size_t i = 1; i < points_.size(); ++i) total += places::metres(points_[i - 1], points_[i]);
-            side_->addChild(label(fbx::xkit::tr("Measure"), 13.0f, kDim, 600));
+            side_->addChild(label(fbx::xkit::tr("Measure"), textSize(TextRole::Body), kDim, 600));
             side_->addChild(label(places::distance(total), 30.0f, kText, 300));
-            side_->addChild(label(fbx::xkit::tr(points_.size() < 2 ? "Click the map, point after point." : "In straight lines, not along roads."), 12.0f, kDim));
+            side_->addChild(label(fbx::xkit::tr(points_.size() < 2 ? "Click the map, point after point." : "In straight lines, not along roads."), textSize(TextRole::Body), kDim));
             side_->addChild(row({button(fbx::xkit::tr("Undo"), [this] { if (!points_.empty()) points_.pop_back(); later(); }), button(fbx::xkit::tr("Start Again"), [this] { points_.clear(); later(); }), button(fbx::xkit::tr("Done"), [this] { XApplication::post([this] { measuring(false); }); }, kBlue)}));
             for (size_t i = 1; i < points_.size(); ++i)
-                side_->addChild(label(std::to_string(i) + ".  " + places::distance(places::metres(points_[i - 1], points_[i])), 12.0f, kDim));
+                side_->addChild(label(std::to_string(i) + ".  " + places::distance(places::metres(points_[i - 1], points_[i])), textSize(TextRole::Body), kDim));
             return;
         }
         if (chosen_) {
             const auto c = *chosen_;
             const auto kept = keptAt(c.at);
-            side_->addChild(label(fits(kept ? kept_.at(*kept).name : c.name.empty() ? fbx::xkit::tr("This place") : c.name, 17.0f, kPanelW - 26), 17.0f, kText, 600));
-            if (!c.detail.empty()) side_->addChild(label(fits(c.detail, 12.0f, kPanelW - 26), 12.0f, kDim));
-            side_->addChild(label(places::shown(c.at) + (here_ ? "  ·  " + fbx::xkit::trf("{0} from you", {places::distance(places::metres(*here_, c.at))}) : ""), 12.0f, kDim));
+            side_->addChild(label(fits(kept ? kept_.at(*kept).name : c.name.empty() ? fbx::xkit::tr("This place") : c.name, textSize(TextRole::Title), kPanelW - 26), textSize(TextRole::Title), kText, 600));
+            if (!c.detail.empty()) side_->addChild(label(fits(c.detail, textSize(TextRole::Body), kPanelW - 26), textSize(TextRole::Body), kDim));
+            side_->addChild(label(places::shown(c.at) + (here_ ? "  ·  " + fbx::xkit::trf("{0} from you", {places::distance(places::metres(*here_, c.at))}) : ""), textSize(TextRole::Body), kDim));
             auto copy = button(fbx::xkit::tr("Copy"), [c] { Clipboard::setString(*XApplication::getBus(), places::shown(c.at)); });
             copy->setAccessibilityLabel(fbx::xkit::tr("Copy where it is"));
             name_ = field(fbx::xkit::tr("Name"), 0);
@@ -1021,12 +1024,12 @@ private:
         if (!found_.empty()) {
             auto clear = button(fbx::xkit::tr("Clear"), [this] { found_.clear(); chosen_.reset(); later(); });
             clear->setAccessibilityLabel(fbx::xkit::tr("Clear the search"));
-            side_->addChild(row({label(fits(fbx::xkit::trf("Found for “{0}”", {looked_for_}), 13.0f, kPanelW - 90), 13.0f, kDim, 600), std::make_shared<Spacer>(1, 1, true), clear}));
+            side_->addChild(row({label(fits(fbx::xkit::trf("Found for “{0}”", {looked_for_}), textSize(TextRole::Body), kPanelW - 90), textSize(TextRole::Body), kDim, 600), std::make_shared<Spacer>(1, 1, true), clear}));
             for (const auto& f : found_) side_->addChild(entry(f.name, f.detail, [this, f] { XApplication::post([this, f] { pick(f); }); }, chosen_ && places::metres(chosen_->at, f.at) < 1));
             side_->addChild(std::make_shared<Spacer>(1, 8));
         }
-        side_->addChild(label(fbx::xkit::tr("Saved places"), 13.0f, kDim, 600));
-        if (kept_.empty()) side_->addChild(label(fbx::xkit::tr("Click the map or search, then Save."), 12.0f, kDim));
+        side_->addChild(label(fbx::xkit::tr("Saved places"), textSize(TextRole::Body), kDim, 600));
+        if (kept_.empty()) side_->addChild(label(fbx::xkit::tr("Click the map or search, then Save."), textSize(TextRole::Body), kDim));
         std::vector<places::Kept> sorted;
         for (const auto& [i, k] : kept_) sorted.push_back(k);
         std::stable_sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
