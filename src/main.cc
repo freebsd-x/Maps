@@ -996,7 +996,7 @@ private:
             double total = 0;
             for (size_t i = 1; i < points_.size(); ++i) total += places::metres(points_[i - 1], points_[i]);
             side_->addChild(label(fbx::xkit::tr("Measure"), textSize(TextRole::Body), kDim, 600));
-            side_->addChild(label(places::distance(total), 30.0f, kText, 300));
+            side_->addChild(label(places::distance(total), textSize(TextRole::Display), kText, 300));
             side_->addChild(label(fbx::xkit::tr(points_.size() < 2 ? "Click the map, point after point." : "In straight lines, not along roads."), textSize(TextRole::Body), kDim));
             side_->addChild(row({button(fbx::xkit::tr("Undo"), [this] { if (!points_.empty()) points_.pop_back(); later(); }), button(fbx::xkit::tr("Start Again"), [this] { points_.clear(); later(); }), button(fbx::xkit::tr("Done"), [this] { XApplication::post([this] { measuring(false); }); }, kBlue)}));
             for (size_t i = 1; i < points_.size(); ++i)
