@@ -4,6 +4,7 @@
 // does the HTTPS and keeps tiles on the disk. The map is put together from them here, as
 // one picture. What a search says, distances and the places kept: places.h.
 
+#include "shared/aside.h"
 #include "places.h"
 #include "xkit/app_settings.h"
 #include "xkit/translator.h"
@@ -320,7 +321,7 @@ static const TilePixels* getTile(const TileKey& key) {
         g_pending[key] = true;
     }
     TileKey k = key;
-    std::thread([k]() { fetchTile(k); }).detach();
+    fbx::aside([k]() { fetchTile(k); });
     return nullptr;
 }
 
@@ -831,7 +832,7 @@ private:
             return;
         }
         const places::Point from{g_lat, g_lon};
-        std::thread([this, mine, from, to] {
+        fbx::aside([this, mine, from, to] {
             for (int i = 1; i <= 14; ++i) {
                 const double t = i / 14.0, ease = t < 0.5 ? 4 * t * t * t : 1 - std::pow(-2 * t + 2, 3) / 2;
                 XApplication::post([=, this] {
@@ -842,7 +843,7 @@ private:
                 });
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
             }
-        }).detach();
+        });
     }
 
     void tapped(float x, float y) {
@@ -883,7 +884,7 @@ private:
         }
         note(fbx::xkit::tr("Searching…"));
         const uint64_t mine = ++asked_;
-        std::thread([this, q, mine] {
+        fbx::aside([this, q, mine] {
             std::string body;
             const bool came = httpGet("https://nominatim.openstreetmap.org/search?q=" + urlEncode(q) + "&format=json&limit=10&accept-language=" + language(), body);
             const auto r = came ? places::read(body) : std::nullopt;
@@ -895,7 +896,7 @@ private:
                 note(!r ? fbx::xkit::tr("The search can't be reached. Is the computer online?") : found_.empty() ? fbx::xkit::trf("Nothing found for “{0}”.", {q}) : "");
                 if (!found_.empty()) pick(found_[0]);
             });
-        }).detach();
+        });
     }
     void pick(const places::Found& f) {
         chosen_ = f;
@@ -919,7 +920,7 @@ private:
             // Only after this very press: it tells ip-api.com the computer's address on
             // the internet, and gets back roughly where that is.
             note(fbx::xkit::tr("Asking ip-api.com where this internet connection is…"));
-            std::thread([this] {
+            fbx::aside([this] {
                 std::string body;
                 places::Point p;
                 const bool ok = httpGet(kIpApiUrl, body) && parseIpApi(body, p.lat, p.lon);
@@ -934,7 +935,7 @@ private:
                     note(city.empty() ? fbx::xkit::tr("Roughly here: by this internet connection's address (ip-api.com), which can be a town or two off.")
                                       : fbx::xkit::trf("Roughly here, near {0}: by this internet connection's address (ip-api.com), which can be a town or two off.", {city}));
                 });
-            }).detach();
+            });
         });
     }
     void here(places::Point p) {
